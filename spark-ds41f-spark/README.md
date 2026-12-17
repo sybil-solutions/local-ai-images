@@ -14,10 +14,11 @@ Reads official Hugging Face safetensors directly via `io_uring` (`--load-format 
   - `tile-ai/tilelang@640fdcae` (`v0.1.16` + pinned submodules) + 14 SM120/SM121 MXFP4/MXFP8/IKET/mbarrier patches.
   - `christopherowen/dgx-spark-networking@b01f350d` (`sparknet 0.6.0`) + 2 event-driven futex RoCE proxy and prefill busy-poll patches.
 - **Tuned runtime patch (`patch/c86-tuned.patch`, Apache-2.0):**
-  - Configurable `C1` adaptive row-cost scaling (`SPARK_DS41F_C1_ROW_COST_SCALE=1.8`) plus unclamped/marginal `dead_rows_tau` (`SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU=1`, `SPARK_DS41F_MARGINAL_TAU=1`, cap `0.25`).
-  - Configurable async Sinkhorn row threshold (`SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS=192`).
+  - Multi-horizon DSpark speculative decoding (`NUM_SPEC_TOKENS=6` default, configurable `5`/`6`/`7`, automatically scaling CUDA graph capture rows to `224` for 32 slots and `long_prefill_token_threshold` to `32544`).
+  - Configurable `C1` adaptive row-cost scaling (`SPARK_DS41F_C1_ROW_COST_SCALE=2.0`) plus unclamped/marginal `dead_rows_tau` (`0.15`, `SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU=1`, `SPARK_DS41F_MARGINAL_TAU=1`, cap `0.28`).
+  - Configurable async Sinkhorn row threshold (`SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS=224`) and unified `sp_prefill.moe_slice_tokens=16384` (`MOE_SLICE_TOKENS=16384`).
   - DSpark tail-layer L2 weight prefetch (`SPARK_DS41F_DSPARK_TAIL_PREFETCH=1`).
-  - Yield-gated TileLang `HybridCopyExtension` (`SPARK_DS41F_HYBRID_COPY=1`, up to 31 copy drafts with 64-bit monotonic ring buffer and DSML structural rules; strictly target-verified, 0.00% target quality drift).
+  - Yield-gated TileLang `HybridCopyExtension` (`SPARK_DS41F_HYBRID_COPY=1`, up to 31 copy drafts, `HYBRID_MAX_CG_ROWS=224`, 64-bit monotonic ring buffer and DSML structural rules; strictly target-verified, 0.00% target quality drift).
   - Server-side runaway loop guard for copy-draft lock-in and tool-arg repetition (upstream PR #1422, credit `TysAIs`).
 
 ## Measured Lossless Reference (4x GB10, Dual-200G Switched RoCEv2, `KL = 0.0000 nats`)
@@ -27,7 +28,8 @@ Reads official Hugging Face safetensors directly via `io_uring` (`--load-format 
 | Steady-state Sonar TP4-switched (300s, 256 prompts) | C1 / C8 / C16 / C32 greedy | **90.1 / 214.4 / 281.4 / 373.6 t/s** | Sampled: 88.7 / 209.3 / 277.6 / 366.6 t/s; 0 failed |
 | Cold prefill (TP4-switched, 32K / 131K / 262K / 1M) | Prefill throughput | **10,038 / 10,360 / 10,417 / 9,810 t/s** | Verified full 1,000,000-token prefill; 99.0% prefix cache hit |
 | Short-prompt multi-stream T=0 (400 tok, prose / code) | C1 / C8 / C16 aggregate | **105.5-181.0 / 346.4-431.0 / 492.5-563.4 t/s** | 100% lossless target verification; QA 150/150, Arith 200/200 |
-| Memory & KV capacity | Unified RAM / KV pool | **~106 GiB / node, 16.5 GiB KV** | Holds 17.86x full 1M contexts across 32 slots; native TP4 vision |
+| Multi-horizon `k=6` + tuned `c1` row-cost + optional zero-mutation DSpark v2 MTP soup (`00044-00046` only, `45/45` stock target shards untouched) | C1 geomean / TS code / Py MoE / Refactor / Prose T=0.7 / C8 / C16 | **136.1 (136.8 pk) / 144.4 / 148.0 (150.1 pk) / 259.2 (264.3 pk) / 90.2 med / 280.3 (285.2 pk) / 345.0 t/s** | 15/15 bit-identical greedy SHA-256 parity vs stock `k=5`; `tool_gate.py` 80/80 strict pass (`T=0.0,0.3,0.7,1.0`, 0 derailments); 20.7K prefill 9,770 t/s |
+| Memory & KV capacity | Unified RAM / KV pool | **~106 GiB / node, 16.5 GiB KV (16-18 GiB free)** | Holds 17.86x full 1M contexts across 32 slots; native TP4 vision; 224 CG rows at `k=6` |
 
 ## Quickstart (4x DGX Spark / GB10)
 

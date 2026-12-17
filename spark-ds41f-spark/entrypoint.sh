@@ -47,6 +47,8 @@ Key environment variables:
   KV_CACHE_BYTES       KV pool bytes per rank (default: 17716740096 = 16.5 GiB, 17.86x 1M ctx)
   MAX_MODEL_LEN        Max context length (default: 1048576)
   MAX_NUM_SEQS         Max active sequences (default: 32)
+  NUM_SPEC_TOKENS      DSpark speculative draft horizon (default: 6; supports 5/6/7)
+  MOE_SLICE_TOKENS     SP prefill MoE slice size (default: 16384)
   MAX_IMAGES           Max images per prompt (default: 67)
   ENABLE_HYBRID_COPY   1 (default) to enable yield-gated HybridCopyExtension (max 31 drafts)
 EOF
@@ -120,19 +122,36 @@ export_runtime_env() {
   export SPARKNET_ROCE_MAX_COLLECTIVE_BYTES="${SPARKNET_ROCE_MAX_COLLECTIVE_BYTES:-4194304}"
   export SPARKNET_ROCE_TIMEOUT_MS="${SPARKNET_ROCE_TIMEOUT_MS:-100}"
 
-  # Lossless candidate-86-r1 runtime tuning defaults
-  export SPARK_DS41F_C1_ROW_COST_SCALE="${SPARK_DS41F_C1_ROW_COST_SCALE:-1.8}"
+  # Lossless candidate-86-r1 runtime tuning defaults (multi-horizon k=6 validated)
+  local max_seqs="${MAX_NUM_SEQS:-32}"
+  local spec_k="${NUM_SPEC_TOKENS:-6}"
+  local default_cg_rows=$(( max_seqs * (1 + spec_k) ))
+  export SPARK_DS41F_C1_ROW_COST_SCALE="${SPARK_DS41F_C1_ROW_COST_SCALE:-2.0}"
   export SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU="${SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU:-1}"
   export SPARK_DS41F_MARGINAL_TAU="${SPARK_DS41F_MARGINAL_TAU:-1}"
-  export SPARK_DS41F_MARGINAL_TAU_CAP="${SPARK_DS41F_MARGINAL_TAU_CAP:-0.25}"
-  export SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS="${SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS:-192}"
+  export SPARK_DS41F_MARGINAL_TAU_CAP="${SPARK_DS41F_MARGINAL_TAU_CAP:-0.28}"
+  export SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS="${SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS:-${default_cg_rows}}"
   export SPARK_DS41F_DSPARK_TAIL_PREFETCH="${SPARK_DS41F_DSPARK_TAIL_PREFETCH:-1}"
   export SPARK_DS41F_HYBRID_COPY="${SPARK_DS41F_HYBRID_COPY:-${ENABLE_HYBRID_COPY:-1}}"
   export SPARK_DS41F_HYBRID_SHARED_CORPUS="${SPARK_DS41F_HYBRID_SHARED_CORPUS:-0}"
   export SPARK_DS41F_HYBRID_MAX_DRAFTS="${SPARK_DS41F_HYBRID_MAX_DRAFTS:-31}"
-  export SPARK_DS41F_HYBRID_MAX_CG_ROWS="${SPARK_DS41F_HYBRID_MAX_CG_ROWS:-192}"
+  export SPARK_DS41F_HYBRID_MAX_CG_ROWS="${SPARK_DS41F_HYBRID_MAX_CG_ROWS:-${default_cg_rows}}"
   export SPARK_DS41F_HYBRID_MIN_YIELD_GAIN="${SPARK_DS41F_HYBRID_MIN_YIELD_GAIN:-0.35}"
   export SPARK_DS41F_HYBRID_MIN_DS_CONF="${SPARK_DS41F_HYBRID_MIN_DS_CONF:-0.20}"
+}
+
+build_cg_sizes() {
+  local max_rows="$1"
+  local sizes="1,2,3,4,6,8,12,16,20,24,28,32"
+  local r=40
+  while [ "${r}" -le "${max_rows}" ]; do
+    sizes="${sizes},${r}"
+    r=$(( r + 8 ))
+  done
+  if [ $(( (max_rows - 32) % 8 )) -ne 0 ] && [ "${max_rows}" -gt 32 ]; then
+    sizes="${sizes},${max_rows}"
+  fi
+  printf '[%s]' "${sizes}"
 }
 
 cmd="${1:-help}"
@@ -155,13 +174,13 @@ case "${cmd}" in
     master_port="${MASTER_PORT:-9999}"
     max_model_len="${MAX_MODEL_LEN:-1048576}"
     max_num_seqs="${MAX_NUM_SEQS:-32}"
+    num_spec_tokens="${NUM_SPEC_TOKENS:-6}"
     kv_cache_bytes="${KV_CACHE_BYTES:-17716740096}"
     max_images="${MAX_IMAGES:-67}"
-
-    moe_slice=4096
-    if [ "${PROFILE:-tp4-switched}" = "tp4-ring" ]; then
-      moe_slice=16384
-    fi
+    moe_slice="${MOE_SLICE_TOKENS:-16384}"
+    max_cg_rows=$(( max_num_seqs * (1 + num_spec_tokens) ))
+    cg_sizes="$(build_cg_sizes "${max_cg_rows}")"
+    long_prefill_threshold=$(( 32768 - max_cg_rows ))
 
     exec vllm serve "${model_path}" \
       --served-model-name "${served_name}" \
@@ -182,18 +201,18 @@ case "${cmd}" in
       --gpu-memory-utilization 0.82 \
       --max-num-batched-tokens 32768 \
       --kv-cache-memory-bytes "${kv_cache_bytes}" \
-      --max-cudagraph-capture-size 192 \
+      --max-cudagraph-capture-size "${max_cg_rows}" \
       --generation-config vllm \
       --override-generation-config '{"temperature":1.0,"top_p":1.0}' \
       --engram-config '{"table_memory":"disk","disk_resident_scales":false,"projection_tp":true}' \
       --attention-backend TILELANG \
       --linear-backend tilelang \
       --moe-backend tilelang \
-      --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_tensor_parallel_size":4,"attention_backend":"TILELANG","draft_sample_method":"greedy","rejection_sample_method":"block","enable_adaptive_verification":true,"adaptive_verification_row_cost":0.035,"copy_drafts_max_drafts":31,"adaptive_verification_c1_concave":true}' \
+      --speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":${num_spec_tokens},\"draft_tensor_parallel_size\":${tp_size},\"attention_backend\":\"TILELANG\",\"draft_sample_method\":\"greedy\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":true,\"adaptive_verification_row_cost\":0.035,\"copy_drafts_max_drafts\":31,\"adaptive_verification_c1_concave\":true}" \
       --jit-monitor-mode off \
-      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["all"],"cudagraph_capture_sizes":[1,2,3,4,6,8,12,16,20,24,28,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192]}' \
+      --compilation-config "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"custom_ops\":[\"all\"],\"cudagraph_capture_sizes\":${cg_sizes}}" \
       --prefix-cache-retention-interval 8192 \
-      --long-prefill-token-threshold 32576 \
+      --long-prefill-token-threshold "${long_prefill_threshold}" \
       --async-scheduling \
       --reasoning-parser deepseek_v41 \
       --tool-call-parser deepseek_v41 \
