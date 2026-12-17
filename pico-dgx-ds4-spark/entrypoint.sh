@@ -20,7 +20,7 @@ set -euo pipefail
 #   PICO_FLEET        Path to fleet.conf (default: /etc/pico/fleet.conf)
 #   PICO_SOCKET       Unix socket between rank 0 and dsfront (default: /tmp/dsgb10-engine.sock)
 #   PICO_LISTEN       dsfront bind addr (default: 127.0.0.1:18893; dsfront forbids 0.0.0.0)
-#   PICO_TOKENIZER    Path to tokenizer.json (default: /models/DeepSeek-V4.1-Flash/tokenizer.json)
+#   PICO_TOKENIZER    Path to tokenizer.json (default: /models/DeepSeek-V4.1-Flash-1214/tokenizer.json)
 #   PICO_MODEL_NAME   Served OpenAI model ID (default: deepseek-v4.1-flash-1214)
 #   PICO_API_KEY_FILE Optional bearer token file for dsfront
 #   PICO_START_FRONT  1 (default on rank 0 in 'serve' mode) or 0
@@ -34,7 +34,7 @@ Usage:
     --ulimit memlock=-1:-1 --device /dev/infiniband:/dev/infiniband \
     -v /path/to/fleet.conf:/etc/pico/fleet.conf:ro \
     -v /path/to/dsgb10:/data/dsgb10 \
-    -v /path/to/DeepSeek-V4.1-Flash:/models/DeepSeek-V4.1-Flash:ro \
+    -v /path/to/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro \
     -e PICO_RANK=0 -e PICO_TRACK=lossless \
     ghcr.io/sybil-solutions/pico-dgx-ds4-spark@sha256:<digest> serve
 
@@ -195,7 +195,7 @@ build_rank_cmd() {
 build_front_cmd() {
   local sock="${PICO_SOCKET:-/tmp/dsgb10-engine.sock}"
   local listen="${PICO_LISTEN:-127.0.0.1:18893}"
-  local tok="${PICO_TOKENIZER:-/models/DeepSeek-V4.1-Flash/tokenizer.json}"
+  local tok="${PICO_TOKENIZER:-/models/DeepSeek-V4.1-Flash-1214/tokenizer.json}"
   local name="${PICO_MODEL_NAME:-deepseek-v4.1-flash-1214}"
   FRONT_CMD=(
     /opt/pico/bin/dsfront serve

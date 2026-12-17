@@ -1,6 +1,6 @@
 # pico-dgx-ds4-spark
 
-Native CUDA/C++20 + RoCEv2 serving image for **`deepseek-ai/DeepSeek-V4.1-Flash`** (`1214` weights, rev `8108c1f477ea07125394e8be834696f6f9b13cfe`, 1M context, DSpark speculative decoding) across **4× NVIDIA DGX Spark (GB10, `sm_121a`, `linux/arm64`)** connected over dual 200G ConnectX-7 RoCEv2 rails.
+Native CUDA/C++20 + RoCEv2 serving image for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (rev `8108c1f477ea07125394e8be834696f6f9b13cfe`, 1M context, DSpark speculative decoding) across **4× NVIDIA DGX Spark (GB10, `sm_121a`, `linux/arm64`)** connected over dual 200G ConnectX-7 RoCEv2 rails.
 
 ## Provenance & License
 
@@ -26,7 +26,7 @@ Select via `-e PICO_TRACK=...`:
 
 ## Quickstart (4× DGX Spark)
 
-1. Convert official `deepseek-ai/DeepSeek-V4.1-Flash` safetensors into per-rank `.dsw` weight files and Engram NVMe shards using the bundled `dsw_convert` and `engram_pack` binaries (see `/opt/pico/fleet.example.conf` and upstream `ds41f-4xgx10-switchless/README.md`).
+1. Convert official `deepseek-ai/DeepSeek-V4.1-Flash-1214` safetensors into per-rank `.dsw` weight files and Engram NVMe shards using the bundled `dsw_convert` and `engram_pack` binaries (see `/opt/pico/fleet.example.conf` and upstream `ds41f-4xgx10-switchless/README.md`).
 2. Verify the 4-node RoCEv2 ring with `ring_test --fleet /etc/pico/fleet.conf --rank <0..3>`.
 3. Launch one container per Spark node (`PICO_RANK=0..3`):
 
@@ -36,7 +36,7 @@ docker run --rm --gpus all --network host --ipc host \
   --device /dev/infiniband:/dev/infiniband \
   -v /path/to/fleet.conf:/etc/pico/fleet.conf:ro \
   -v /path/to/dsgb10:/data/dsgb10 \
-  -v /path/to/DeepSeek-V4.1-Flash:/models/DeepSeek-V4.1-Flash:ro \
+  -v /path/to/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro \
   -e PICO_RANK=0 \
   -e PICO_TRACK=lossless \
   -e PICO_LISTEN=127.0.0.1:18893 \
