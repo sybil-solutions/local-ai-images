@@ -102,7 +102,8 @@ RUN chmod 0755 /opt/pico/entrypoint.sh /opt/pico/bin/* \
  && ln -sf /opt/pico/bin/dsw_verify /usr/local/bin/dsw_verify \
  && ln -sf /opt/pico/bin/engram_pack /usr/local/bin/engram_pack \
  && ln -sf /opt/pico/bin/engram_e2e /usr/local/bin/engram_e2e \
- && /opt/pico/bin/dsfront --help >/dev/null \
+ && (/opt/pico/bin/dsfront --help 2>&1 || true) | grep -q "dsfront serve" \
+ && /opt/pico/entrypoint.sh help | grep -q "pico-dgx-ds4-spark" \
  && missing=$(ldd /opt/pico/bin/dsgb10_rank | awk '/=> not found/ && $1 != "libcuda.so.1" {print $1}') \
  && test -z "$missing"
 

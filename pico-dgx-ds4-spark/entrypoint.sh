@@ -206,6 +206,11 @@ build_front_cmd() {
     --encoding "${PICO_ENCODING:-1017}"
     --prediction
   )
+  if [ "${PICO_THINKING:-1}" = "1" ]; then
+    FRONT_CMD+=(--thinking)
+  else
+    FRONT_CMD+=(--no-thinking)
+  fi
   if [ -n "${PICO_API_KEY_FILE:-}" ]; then
     FRONT_CMD+=(--api-key-file "${PICO_API_KEY_FILE}")
   fi
