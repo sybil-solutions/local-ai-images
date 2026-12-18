@@ -23,8 +23,8 @@ ADD --checksum=sha256:0dec3ad4ea08560fcd8283fc4952249267978dc712033d2f99f2f1d0f0
     /tmp/nemochonk.tgz
 COPY nemochonk-sm12x-tp2-opt.patch /opt/nemochonk/
 
-RUN set -euo pipefail; \
-    D=$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parents[1])'); \
+RUN set -eu; \
+    D=/usr/local/lib/python3.14/dist-packages; \
     test -d "$D/vllm"; \
     mkdir -p /tmp/nc; \
     tar -xzf /tmp/nemochonk.tgz -C /tmp/nc --strip-components=1; \
