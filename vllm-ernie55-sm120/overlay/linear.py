@@ -831,7 +831,7 @@ def _declare_block32(
             groups != 1
             or (split and split["rows"] > MXFP8_DECODE_ROWS)
             or any(height <= 0 or height > DECODE_ROWS for height in single_heights)
-            or any(DECODE_ROWS % height for height in multi_heights)
+            or any((DECODE_ROWS % height and height % DECODE_ROWS) for height in multi_heights)
         ):
             # A producer pads to whole DECODE_ROWS tiles (mxfp8_rows) for one GEMM.
             raise ValueError(

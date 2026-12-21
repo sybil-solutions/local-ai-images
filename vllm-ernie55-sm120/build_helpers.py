@@ -172,6 +172,7 @@ def verify_runtime():
         "/opt/ernie55-sm120/overlay_v5/ernie55_fused_ar_sm120.so",
         "/opt/ernie55-sm120/overlay_v6/ernie55_fast_router_sm120.so",
         "/opt/ernie55-sm120/overlay_v7/ernie55_fast_routing_sm120.so",
+        "/opt/ernie55-sm120/overlay_v10/ernie55_fused_ar_v3_sm120.so",
     ):
         assert Path(p).read_bytes()[:4] == b"\x7fELF", f"missing ELF {p}"
     for p in (
@@ -179,6 +180,7 @@ def verify_runtime():
         "/opt/ernie55-sm120/overlay_v5/ernie55_fused_ar_sm120.so",
         "/opt/ernie55-sm120/overlay_v6/ernie55_fast_router_sm120.so",
         "/opt/ernie55-sm120/overlay_v7/ernie55_fast_routing_sm120.so",
+        "/opt/ernie55-sm120/overlay_v10/ernie55_fused_ar_v3_sm120.so",
     ):
         ctypes.CDLL(p)
 

@@ -228,14 +228,7 @@ def _mxfp8_gemm(
             if shards > 1:
                 T.clear(C_total)
             for ko in T.Pipelined(k_blocks, num_stages=num_stages):
-                if padded_rows:
-                    for i, k in T.Parallel(block_M, block_K):
-                        A_shared[i, k] = A[
-                            T.min(by * block_M + i, M - 1),
-                            a_k + ko * block_K + k,
-                        ]
-                else:
-                    T.copy(A[by * block_M, a_k + ko * block_K], A_shared)
+                T.copy(A[by * block_M, a_k + ko * block_K], A_shared)
                 if not tile_contiguous:
                     T.copy(B[bx * block_N, ko * block_K], B_shared)
                 elif sub_tiles_k == 1:
@@ -267,11 +260,18 @@ def _mxfp8_gemm(
                 # 32. That is the per-row broadcast's word, and it stays on the
                 # last block row when the tile runs past N.
                 word0 = ko * block_K // SF_WORD_K
-                for i, w in T.Parallel(block_M, block_words):
-                    SFA_shared[i, w] = SFA[
-                        T.min(by * block_M + i, M - 1),
-                        a_word + T.min(word0 + w, sf_words - 1),
-                    ]
+                if padded_rows:
+                    for i, w in T.Parallel(block_M, block_words):
+                        SFA_shared[i, w] = SFA[
+                            by * block_M + i,
+                            a_word + T.min(word0 + w, sf_words - 1),
+                        ]
+                else:
+                    for i, w in T.Parallel(block_M, block_words):
+                        SFA_shared[i, w] = SFA[
+                            T.min(by * block_M + i, M - 1),
+                            a_word + T.min(word0 + w, sf_words - 1),
+                        ]
                 for j, w in T.Parallel(block_N, block_words):
                     row = T.min(bx * block_N + j, total_N - 1)
                     SFB_shared[j, w] = SFB[
@@ -358,15 +358,12 @@ def _mxfp8_gemm_partials(
             T.clear(C_local)
             for kb in T.Pipelined(shard_blocks, num_stages=num_stages):
                 ko = s * shard_blocks + kb
-                for i, k in T.Parallel(block_M, block_K):
-                    A_shared[i, k] = A[
-                        T.min(by * block_M + i, M - 1), ko * block_K + k
-                    ]
+                T.copy(A[by * block_M, ko * block_K], A_shared)
                 T.copy(B[bx * block_N, ko * block_K], B_shared)
                 word0 = ko * block_K // SF_WORD_K
                 for i, w in T.Parallel(block_M, block_words):
                     SFA_shared[i, w] = SFA[
-                        T.min(by * block_M + i, M - 1),
+                        by * block_M + i,
                         T.min(word0 + w, sf_words - 1),
                     ]
                 for j, w in T.Parallel(block_N, block_words):
@@ -583,14 +580,7 @@ def _mxfp8_gemm_rope_mxfp4_decode(
             C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
             T.clear(C_local)
             for ko in T.Pipelined(k_blocks, num_stages=num_stages):
-                if padded_rows:
-                    for i, k in T.Parallel(block_M, block_K):
-                        A_shared[i, k] = A[
-                            T.min(by * block_M + i, M - 1),
-                            ko * block_K + k,
-                        ]
-                else:
-                    T.copy(A[by * block_M, ko * block_K], A_shared)
+                T.copy(A[by * block_M, ko * block_K], A_shared)
                 if not tile_contiguous:
                     T.copy(B[bx * block_N, ko * block_K], B_shared)
                 elif sub_tiles_k == 1:
@@ -618,11 +608,18 @@ def _mxfp8_gemm_rope_mxfp4_decode(
                             ],
                         )
                 word0 = ko * block_K // SF_WORD_K
-                for i, w in T.Parallel(block_M, block_words):
-                    SFA_shared[i, w] = SFA[
-                        T.min(by * block_M + i, M - 1),
-                        T.min(word0 + w, sf_words - 1),
-                    ]
+                if padded_rows:
+                    for i, w in T.Parallel(block_M, block_words):
+                        SFA_shared[i, w] = SFA[
+                            by * block_M + i,
+                            T.min(word0 + w, sf_words - 1),
+                        ]
+                else:
+                    for i, w in T.Parallel(block_M, block_words):
+                        SFA_shared[i, w] = SFA[
+                            T.min(by * block_M + i, M - 1),
+                            T.min(word0 + w, sf_words - 1),
+                        ]
                 for j, w in T.Parallel(block_N, block_words):
                     row = T.min(bx * block_N + j, N - 1)
                     SFB_shared[j, w] = SFB[
@@ -2922,15 +2919,15 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
     },
     (6144, 4096): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        32: dict(block_N=64, block_K=128, num_stages=3, threads=128),
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
     },
     (16384, 1024): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=64, block_K=128, num_stages=3, threads=128),
+        32: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        48: dict(block_N=64, block_K=128, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
     (8192, 1024): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
@@ -2942,19 +2939,26 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
     (4096, 4096): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        32: dict(block_N=32, block_K=128, num_stages=4, threads=128),
+        48: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
+    },
+    (6144, 4096): {
+        16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        48: dict(block_N=64, block_K=128, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=128, num_stages=3, threads=128),
+        128: dict(block_N=64, block_K=128, num_stages=2, threads=128),
     },
     (4096, 8192): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        32: dict(block_N=32, block_K=128, num_stages=4, threads=128),
+        48: dict(block_N=64, block_K=256, num_stages=2, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
     (2048, 4096): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
@@ -2966,19 +2970,20 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
     (14336, 4096): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        48: dict(block_N=64, block_K=128, num_stages=3, threads=128),
         64: dict(block_N=64, block_K=128, num_stages=3, threads=128),
+        128: dict(block_N=64, block_K=128, num_stages=2, threads=128),
     },
     (4096, 7168): {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=128, num_stages=3, threads=128),
+        32: dict(block_N=32, block_K=128, num_stages=4, threads=128),
+        48: dict(block_N=64, block_K=256, num_stages=2, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
     # ERNIE 5.5 DSpark main_proj TP2 shard (2048 x 12288) and full (4096 x 12288).
     (2048, 12288): {
@@ -2991,7 +2996,7 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
         16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
-        64: dict(block_N=32, block_K=256, num_stages=3, threads=128),
+        64: dict(block_N=64, block_K=256, num_stages=2, threads=128),
     },
 }
 
@@ -3167,16 +3172,15 @@ def split_row_tile(rows: int) -> int:
 # shared experts' gate/up and down; Q-B, the indexer's Q-B and the DSpark main
 # projection run faster on their prefill tiles.
 WIDE_DECODE: dict[tuple[int, int], dict[int, int]] = {
-    (2048, 4096): {128: 32},
+    (2048, 4096): {128: 64},
     (4096, 4096): {128: 64},
+    (6144, 4096): {128: 128},
+    (14336, 4096): {128: 128},
     (4096, 2048): {128: 64},
+    (4096, 1024): {128: 64},
+    (4096, 7168): {128: 64},
+    (4096, 8192): {128: 64},
     (4096, 12288): {128: 64},
-    (4096, 4096): {96: 32, 128: 64},
-    (6144, 4096): {96: 32, 128: 64},
-    (4096, 2048): {96: 32, 128: 64},
-    (4096, 1024): {96: 32, 128: 64},
-    (4096, 7168): {96: 32, 128: 64},
-    (4096, 8192): {96: 32, 128: 64},
     (1792, 5120): {96: 32, 128: 64},
     (1536, 5120): {128: 64},
     (224, 5120): {96: 32, 128: 64},

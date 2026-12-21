@@ -324,7 +324,7 @@ class VHAPostMix(nn.Module):
             if (
                 self.tp_size == 2
                 and head_dim in (256, 512)
-                and num_tokens > 64
+                and num_tokens >= 16
                 and not _STRICT_PREFILL_INVARIANCE
             ):
                 from vllm.distributed import get_tp_group
@@ -379,13 +379,23 @@ class VHAPostMix(nn.Module):
                         sp_ch.ring_doorbell(vha_seq, nbytes_vha)
                         sp_ch.wait_op(vha_seq)
                     else:
-                        recv_buf = torch.empty_like(send_buf)
-                        peer = 1 - self.tp_rank
-                        stream = current_stream()
-                        tp_comm.nccl.ncclGroupStart()
-                        tp_comm.send(send_buf, peer, stream)
-                        tp_comm.recv(recv_buf, peer, stream)
-                        tp_comm.nccl.ncclGroupEnd()
+                        ca_comm = getattr(
+                            get_tp_group().device_communicator, "b12x_ar_comm", None
+                        )
+                        if (
+                            ca_comm is not None
+                            and hasattr(ca_comm, "should_p2p_exchange")
+                            and ca_comm.should_p2p_exchange(send_buf)
+                        ):
+                            recv_buf = ca_comm.p2p_exchange(send_buf)
+                        else:
+                            recv_buf = torch.empty_like(send_buf)
+                            peer = 1 - self.tp_rank
+                            stream = current_stream()
+                            tp_comm.nccl.ncclGroupStart()
+                            tp_comm.send(send_buf, peer, stream)
+                            tp_comm.recv(recv_buf, peer, stream)
+                            tp_comm.nccl.ncclGroupEnd()
                     _vha_add_v_fp8_inplace_kernel[(num_tokens, head_dim // bd)](
                         o,
                         self._v_bf16,
@@ -1311,13 +1321,23 @@ def vha_tp2_inv_rope_fp8_quant(
             sp_ch.ring_doorbell(vha_seq, nbytes_vha)
             sp_ch.wait_op(vha_seq)
         else:
-            recv_buf = torch.empty_like(send_buf)
-            peer = 1 - vha.tp_rank
-            stream = current_stream()
-            tp_comm.nccl.ncclGroupStart()
-            tp_comm.send(send_buf, peer, stream)
-            tp_comm.recv(recv_buf, peer, stream)
-            tp_comm.nccl.ncclGroupEnd()
+            ca_comm = getattr(
+                get_tp_group().device_communicator, "b12x_ar_comm", None
+            )
+            if (
+                ca_comm is not None
+                and hasattr(ca_comm, "should_p2p_exchange")
+                and ca_comm.should_p2p_exchange(send_buf)
+            ):
+                recv_buf = ca_comm.p2p_exchange(send_buf)
+            else:
+                recv_buf = torch.empty_like(send_buf)
+                peer = 1 - vha.tp_rank
+                stream = current_stream()
+                tp_comm.nccl.ncclGroupStart()
+                tp_comm.send(send_buf, peer, stream)
+                tp_comm.recv(recv_buf, peer, stream)
+                tp_comm.nccl.ncclGroupEnd()
         if aligned:
             _vha_tp2_fp8_inv_rope_quant_kernel[(aligned, head_dim // block)](
                 o,
@@ -1881,25 +1901,32 @@ def _tilelang_wo_a_decode(
     num_tokens, num_heads, head_dim = o.shape
     width = num_heads * head_dim
     k = width // n_groups
-    block_M = next(h for h in DECODE_TILE_ROWS if num_tokens <= h)
-    key = (o_lora_rank, k, n_groups, block_M)
+    if num_tokens <= 64:
+        block_M = next(h for h in DECODE_TILE_ROWS if num_tokens <= h)
+        padded = block_M
+        bN, bK, stg = 32, 128, (4 if block_M <= 32 else 3)
+    else:
+        block_M = 64
+        padded = ((num_tokens + 63) // 64) * 64
+        bN, bK, stg = 64, 256, 2
+    key = (o_lora_rank, k, n_groups, block_M, bN, bK, stg)
     ker = _WO_A_DECODE_KERNELS.get(key)
     if ker is None:
         ker = mxfp8_gemm_decode(
             o_lora_rank,
             k,
             block_M=block_M,
-            block_N=64,
-            block_K=256,
-            num_stages=2,
+            block_N=bN,
+            block_K=bK,
+            num_stages=stg,
             threads=128,
             padded_rows=True,
             groups=n_groups,
         )
         _WO_A_DECODE_KERNELS[key] = ker
-    xq = torch.empty((block_M, width), dtype=torch.float8_e4m3fn, device=o.device)
+    xq = torch.empty((padded, width), dtype=torch.float8_e4m3fn, device=o.device)
     xsf = torch.empty(
-        (block_M, 4 * scale_words(width)), dtype=torch.uint8, device=o.device
+        (padded, 4 * scale_words(width)), dtype=torch.uint8, device=o.device
     )
     _run_inv_rope_mxfp8_cast(
         o, positions, cos_sin_cache, xq, xsf, nope_dim=nope_dim, rope_dim=rope_dim
@@ -3721,7 +3748,7 @@ class Ernie5_5HCAAttentionMixin:
             and self.rope_head_dim % 2 == 0
             and triton.next_power_of_2(self.rope_head_dim // 2) == self.rope_head_dim // 2
         ):
-            wo_a_fn = _tilelang_wo_a_decode if num_tokens <= 64 else _tilelang_wo_a_prefill
+            wo_a_fn = _tilelang_wo_a_decode if num_tokens <= 128 else _tilelang_wo_a_prefill
             z = wo_a_fn(
                 o,
                 positions,

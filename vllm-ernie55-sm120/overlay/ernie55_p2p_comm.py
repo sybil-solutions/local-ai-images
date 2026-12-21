@@ -23,13 +23,14 @@ _SO_CANDIDATES = (
 
 _FUSED_LIB: Any = None
 _FUSED_SO_CANDIDATES = (
+    "/opt/ernie55-sm120/overlay_v10/ernie55_fused_ar_v3_sm120.so",
     "/opt/ernie55-sm120/overlay_v5/ernie55_fused_ar_sm120.so",
 )
 
 _K_NSLOTS = 4
 _K_FLAG_STRIDE = 32
 _AG_SLOT_BYTES = 524288 * 16  # 8 MiB / rank / slot (must match ernie55_p2p_ar_sm120.cu)
-_FUSED_MAX_U4 = 262144        # 4 MiB / slot -> 16 MiB total HBM for 4 slots (covers ALL decode AR!)
+_FUSED_MAX_U4 = 262144        # 4 MiB / slot -> 16 MiB total VRAM for 4 slots (covers ALL decode AR!)
 
 
 def _load_ext():
@@ -69,6 +70,14 @@ def _load_fused_lib():
             ]
             lib.fused_ar_run.restype = None
             lib.fused_ar_destroy.argtypes = [ctypes.c_void_p]
+            lib.fused_p2p_exchange_run.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+            ]
             lib.fused_ar_destroy.restype = None
             _FUSED_LIB = lib
             return _FUSED_LIB
@@ -148,7 +157,7 @@ class Ernie55P2PComm:
 
         self.disabled = False
         logger.info_once(
-            "Ernie55P2PComm ACTIVE (rank=%d dev=%d<->%d, Unified 64-CTA 1-Kernel AR<=4 MiB [16 MiB], AG<=%d MiB, PDL=%s)",
+            "Ernie55P2PComm ACTIVE (rank=%d dev=%d<->%d, Tiered 16/64/128-CTA 1-Kernel AR+Exch<=4 MiB [21 MiB], AG<=%d MiB, PDL=%s)",
             self.rank, dev_idx, peer_dev, _AG_SLOT_BYTES // (1024 * 1024), self.use_pdl,
         )
 
@@ -190,6 +199,27 @@ class Ernie55P2PComm:
             stream_ptr,
         )
         return out.view(orig_shape)
+
+    def should_p2p_exchange(self, send_buf: torch.Tensor) -> bool:
+        if self.disabled or not send_buf.is_cuda:
+            return False
+        nbytes = send_buf.nbytes
+        return 0 < nbytes <= self.max_ar_bytes and (nbytes % 16) == 0
+
+    def p2p_exchange(self, send_buf: torch.Tensor) -> torch.Tensor:
+        orig_shape = send_buf.shape
+        sc = send_buf if send_buf.is_contiguous() else send_buf.contiguous()
+        recv_buf = torch.empty_like(sc)
+        stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+        self.fused_lib.fused_p2p_exchange_run(
+            self.fused_handle,
+            int(sc.data_ptr()),
+            int(recv_buf.data_ptr()),
+            sc.nbytes // 16,
+            1 if self.use_pdl else 0,
+            stream_ptr,
+        )
+        return recv_buf.view(orig_shape)
 
     def should_all_gather(self, input_: torch.Tensor, dim: int) -> bool:
         if self.disabled or not self.ag_ready or not input_.is_cuda:
