@@ -628,7 +628,8 @@ index 27acd42..c565318 100644
 +        *reinterpret_cast<float2*>(dst + (g + 8) * kHead + d) = make_float2(o[i][2], o[i][3]);
 +      }
 +    }
-+  }
+   }
+-  if (a.splits == 1) {
 +  if constexpr (Wide) {
 +    if (live != 1) {
 +      __syncthreads();
@@ -674,48 +675,15 @@ index 27acd42..c565318 100644
 +#pragma unroll
 +        for (int j = 0; j < 4; ++j) o[i][j] = __fadd_rn(first[i][j], __fmul_rn(o[i][j], j < 2 ? z0 : z1));
 +    }
-   }
--  if (a.splits == 1) {
++  }
 +  if (Wide || a.splits == 1) {
      float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
      uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
  #pragma unroll
-@@ -336,38 +450,1597 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
+@@ -336,11 +450,1544 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
  
  }  // namespace
  
--void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
--                 Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
--                 AttnScratch scratch, cudaStream_t s, bool pdl) {
--  static bool once = [] {
--    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
--    return true;
--  }();
--  (void)once;
--  if (kmax % kBlk) die("sparse_attn: kmax %d", kmax);
--  check_slots(win, "sparse_attn");
--  check_slots(ckv, "sparse_attn");
--  AttnArgs a{};
--  a.q = q_pre;
--  a.pos = pos;
--  a.wb = wb;
--  a.nwin = wb.lo || wb.hi ? kWinBlocksMax : kWinBlocks;
--  a.table = table;
--  a.win = win;
--  a.ckv = ckv;
--  a.topk = topk;
--  a.kmax = kmax;
--  a.sink = sink;
--  a.scale = (float)std::pow(512.0, -0.5);
--  a.nblocks = a.nwin + kmax / kBlk;
--  splits = std::max(1, std::min(splits, a.nblocks));
--  a.per_split = (a.nblocks + splits - 1) / splits;
--  a.splits = (a.nblocks + a.per_split - 1) / a.per_split;
--  if (a.splits > 1 && a.splits > scratch.max_splits) die("sparse_attn: %d splits, scratch for %d", a.splits, scratch.max_splits);
--  a.out = out;
--  a.po = scratch.o;
--  a.pml = scratch.ml;
--  launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
 +
 +__constant__ float c_e2m1_lut[16] = {
 +    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -2234,10 +2202,12 @@ index 27acd42..c565318 100644
 +  return m;
 +}
 +
-+void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
-+                 Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
+ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
+                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
+-                 AttnScratch scratch, cudaStream_t s, bool pdl) {
 +                 AttnScratch scratch, cudaStream_t s, bool pdl, bool wide) {
-+  static bool once = [] {
+   static bool once = [] {
+-    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
 +    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
 +    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
 +    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel_online64<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
@@ -2254,37 +2224,25 @@ index 27acd42..c565318 100644
 +    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ5, attn_kernel_online64_w8_fast<true>, 256, kAttnSmemW8);
 +    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ6, attn_kernel_online64_w8_pipe<true>, 256, kAttnSmemW8);
 +    std::printf("attn: fast_mode=%d online64_w8 smem=%zu occ4=%d occ5=%d occ6=%d CTAs/SM (8 warps/CTA)\n", attn_fast_mode(), kAttnSmemW8, occ4, occ5, occ6);
-+    return true;
-+  }();
-+  (void)once;
-+  if (kmax % kBlk) die("sparse_attn: kmax %d", kmax);
-+  check_slots(win, "sparse_attn");
-+  check_slots(ckv, "sparse_attn");
-+  AttnArgs a{};
-+  a.q = q_pre;
-+  a.pos = pos;
-+  a.wb = wb;
-+  a.nwin = wb.lo || wb.hi ? kWinBlocksMax : kWinBlocks;
-+  a.table = table;
-+  a.win = win;
-+  a.ckv = ckv;
-+  a.topk = topk;
-+  a.kmax = kmax;
-+  a.sink = sink;
-+  a.scale = (float)std::pow(512.0, -0.5);
-+  a.nblocks = a.nwin + kmax / kBlk;
-+  splits = std::max(1, std::min(splits, a.nblocks));
+     return true;
+   }();
+   (void)once;
+@@ -361,13 +2008,39 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows,
+   a.scale = (float)std::pow(512.0, -0.5);
+   a.nblocks = a.nwin + kmax / kBlk;
+   splits = std::max(1, std::min(splits, a.nblocks));
 +  const int req_fm = attn_fast_mode();
 +  const bool fast_online = wide && (req_fm == 1 || req_fm == 3 || req_fm == 4 || req_fm == 5 || req_fm == 6) && rows >= 1 && a.nwin == 2 && kmax <= 512 && splits == a.nblocks;
 +  wide = fast_online || (wide && rows >= 32 && a.nwin == 2 && kmax <= 512 && splits == a.nblocks &&
 +                         scratch.o && scratch.max_splits >= a.nblocks);
 +  if (wide) splits = 1;
-+  a.per_split = (a.nblocks + splits - 1) / splits;
-+  a.splits = (a.nblocks + a.per_split - 1) / a.per_split;
-+  if (a.splits > 1 && a.splits > scratch.max_splits) die("sparse_attn: %d splits, scratch for %d", a.splits, scratch.max_splits);
-+  a.out = out;
-+  a.po = scratch.o;
-+  a.pml = scratch.ml;
+   a.per_split = (a.nblocks + splits - 1) / splits;
+   a.splits = (a.nblocks + a.per_split - 1) / a.per_split;
+   if (a.splits > 1 && a.splits > scratch.max_splits) die("sparse_attn: %d splits, scratch for %d", a.splits, scratch.max_splits);
+   a.out = out;
+   a.po = scratch.o;
+   a.pml = scratch.ml;
+-  launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
 +  const int fm = fast_online ? req_fm : (wide ? req_fm : 0);
 +  if (fm == 6) {
 +    static const bool kv_stream6 = !getenv("DSGB10_ATTN_KV_STREAM") || atoi(getenv("DSGB10_ATTN_KV_STREAM")) != 0;
@@ -6720,20 +6678,21 @@ index e210ddb..93b9ac1 100644
          const int te = ex[j], tp = pos[j];
          ex[j] = ex[j - 1], pos[j] = pos[j - 1], ex[j - 1] = te, pos[j - 1] = tp;
        }
-+}
-+
+-#pragma unroll
+-  for (int k = 0; k < kTopK; ++k) pos_srt[m * kTopK + k] = pos[k];
+ }
+ 
+-// Up: CTA = (64 intermediate rows q, one 64-row tile of an expert), 4 warps; warp w streams w1 and w3
 +// One pair of prefix sums per expert, including zero-count experts in the last warp.
 +__device__ __forceinline__ int2 warp_prefix(int2 v) {
- #pragma unroll
--  for (int k = 0; k < kTopK; ++k) pos_srt[m * kTopK + k] = pos[k];
++#pragma unroll
 +  for (int d = 1; d < 32; d <<= 1) {
 +    const int x = __shfl_up_sync(0xffffffffu, v.x, d), y = __shfl_up_sync(0xffffffffu, v.y, d);
 +    if ((threadIdx.x & 31) >= d) v.x += x, v.y += y;
 +  }
 +  return v;
- }
- 
--// Up: CTA = (64 intermediate rows q, one 64-row tile of an expert), 4 warps; warp w streams w1 and w3
++}
++
 +template <bool Split, int K>
 +__global__ void __launch_bounds__(512) k_moe_bucket_scatter(MoePArgs a, int bm, int ndone) {
 +  __shared__ int cursor[512], positions[Split ? 1 : 256 * K];
@@ -9987,11 +9946,6 @@ index 5682441..ed30f1b 100644
 -      inject(sink, L, "x", pos0, R, x, kHcDim * 2);
 -      inject(sink, L, "pre_mix", pos0, R, pm[L & 1], kHc * 4);
 -      fresh = true;
--    }
--    if (engram_layer(L) && store) {
--      engram_apply(L, R);
--      if (dumps) dump(sink, L, "engram_out", pos0, R, x, kHcDim * 2);
--      fresh = true;
 +  static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
 +  const int wide_head8 = wide_head8_mode();
 +  const int wide_head8_min = wide_head8_min_rows();
@@ -10027,6 +9981,11 @@ index 5682441..ed30f1b 100644
 +      const bool ffn_norm_ready = attention(L, R, ctx, dumps, sub_in, sink, pos0, next_norm_ready);
 +      next_norm_ready = ffn(L, R, dumps, sink, pos0, ffn_norm_ready, !inj);
      }
+-    if (engram_layer(L) && store) {
+-      engram_apply(L, R);
+-      if (dumps) dump(sink, L, "engram_out", pos0, R, x, kHcDim * 2);
+-      fresh = true;
+-    }
 -    if (mh_on && L >= kSpecLayer0) spec_hidden(L, R);  // DSpark's main_hidden: the layer's input stream
 -    if (fresh) attn::hc_pre(U(x), pm[L & 1], R, nullptr, U(yraw), nullptr, st);
 -    attention(L, R, ctx, dumps, sub_in, sink, pos0);
@@ -10496,12 +10455,23 @@ index 77c5610..be11605 100644
    const int Q = p.rq, r0 = p.r0, n = p.n;
    // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
    const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+-  if (n > 0) {
+-    const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
+-                                {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
+-    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+-    if (ncomp) {
+-      dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
+-      if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
+-      else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
+-    }
+-  }
 +  static const bool ag_qnorm_fp8 = getenv("DSGB10_AG_QNORM_FP8") && atoi(getenv("DSGB10_AG_QNORM_FP8")) != 0;
 +  const bool pre_qnorm = ag_qnorm_fp8 && (Q % 2 == 0);
-+  const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
-+                             {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-+                             {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-+                             {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
+   const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
+                              {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
+                              {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
+                              {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
+-  comm::allgather_multi(ch, ag, 2 + ncomp, st);
 +  const comm::AgSeg ag_fp8[5] = {{p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora},
 +                                 {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)},
 +                                 {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
@@ -10509,11 +10479,10 @@ index 77c5610..be11605 100644
 +                                 {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
 +  static const bool ag_attn_ovl = !getenv("DSGB10_PF_AG_ATTN_OVL") || atoi(getenv("DSGB10_PF_AG_ATTN_OVL")) != 0;
 +  static const int ag_ovl_cta_a = getenv("DSGB10_AG_OVL_CTA") ? atoi(getenv("DSGB10_AG_OVL_CTA")) : 24;
-   if (n > 0) {
-     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
-                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
-     dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
--    if (ncomp) {
++  if (n > 0) {
++    const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
++                                {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
++    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
 +    if (pre_qnorm) {
 +      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr + (size_t)r0 * kQLora), n, st);
 +      dsk::act_quant(p.qr + (size_t)r0 * kQLora, n, kQLora, p.qq + (size_t)r0 * kQLora,
@@ -10533,18 +10502,13 @@ index 77c5610..be11605 100644
 +    comm::allgather_multi(ch, ag + 2, ncomp, st);
 +  } else {
 +    if (n > 0 && ncomp) {
-       dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
-       if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
-       else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
-     }
++      dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
++      if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
++      else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
++    }
 +    if (pre_qnorm) comm::allgather_multi(ch, ag_fp8, 3 + ncomp, st);
 +    else comm::allgather_multi(ch, ag, 2 + ncomp, st);
-   }
--  const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
--                             {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
--                             {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
--                             {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
--  comm::allgather_multi(ch, ag, 2 + ncomp, st);
++  }
    // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys
    const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
    const float2* tab = L < 2 ? rope_plain : rope_yarn;
@@ -10556,10 +10520,6 @@ index 77c5610..be11605 100644
 -    const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
 -    attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
 -                          k.compressed(), k.keys(), nullptr, 0, st);
--  }
--  // queries: q_norm, act_quant, wq_b; the index layers' top-k
--  attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
--  dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
 +  auto window = [&](int u) {
 +    return attn::Window{ring_kv0[L] + u * kRingKvBytes, ring_sc0[L] + u * kRingScBytes};
 +  };
@@ -10616,7 +10576,10 @@ index 77c5610..be11605 100644
 +      attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
 +      dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
 +    }
-+  }
+   }
+-  // queries: q_norm, act_quant, wq_b; the index layers' top-k
+-  attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
+-  dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
 +  if (kv_on_cs) rs_join(p, st);
@@ -11960,7 +11923,7 @@ index 25ab450..570c666 100644
 -    for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
 +    // An all-intermediate step or ndb==0 (adaptive high-C bypass) skips the draft switch (out of range).
 +    cudaGraphSetConditional(hpass, (S && d->ndb > 0) ? (unsigned)(S - 1) : ~0u);
-+  }
+   }
 +  __syncthreads();
 +  const int S = s_S;
 +  const int nd = d->ndb;
@@ -11970,7 +11933,7 @@ index 25ab450..570c666 100644
 +  for (int idx = threadIdx.x; idx < ops::kMaxSess * nd; idx += blockDim.x) {
 +    const int c = idx / nd;
 +    pstab[idx] = c < S ? d->sess_slot[bent[c]] : 0;
-   }
++  }
 +  for (int k = threadIdx.x; k < hif.n; k += blockDim.x)
 +    cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
 +  for (int k = threadIdx.x; k < hchk.n; k += blockDim.x)
@@ -12011,6 +11974,34 @@ index 25ab450..570c666 100644
 -        if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
 -      if (bq < 0) break;
 -      --sn[bq], --rows;
+-    }
+-    // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
+-    // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
+-    // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
+-    // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
+-    if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
+-      auto cost = [&](int R) {
+-        return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
+-                                : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
+-      };
+-      auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
+-        int bq = -1;
+-        float bv = 2.f;
+-        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+-          if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
+-        *v = bv;
+-        return bq;
+-      };
+-      float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
+-      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+-        if (sn[q] >= 0) {
+-          etok += 1.f;
+-          for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
+-        }
+-      for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
+-        const int q = low(&v);
+-        if (q < 0 || v >= in->wsmin) break;
+-        --sn[q], --rows, etok -= v;
 +  // Bit-exact parallel spec_trim across all 1024 threads (zero keep[1024] local-mem spills).
 +  if (in->rbudget > 0) {
 +    __shared__ float sbv[32];
@@ -12030,7 +12021,17 @@ index 25ab450..570c666 100644
 +        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
 +        const int oq = __shfl_down_sync(0xffffffffu, bq, off);
 +        if (oq >= 0 && (bq < 0 || ov < bv || (ov == bv && oq > bq))) bv = ov, bq = oq;
-+      }
+       }
+-      int keep[ops::kMaxSess];
+-      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
+-      float best = etok / cost(rows);
+-      for (float v; rows > kDecodeRows;) {
+-        const int q = low(&v);
+-        if (q < 0) break;
+-        --sn[q], --rows, etok -= v;
+-        if (etok / cost(rows) > best) {
+-          best = etok / cost(rows);
+-          for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
 +      if (lane == 0) sbv[warp] = bv, sbq[warp] = bq;
 +      __syncthreads();
 +      if (warp == 0) {
@@ -12065,32 +12066,11 @@ index 25ab450..570c666 100644
 +          --sn[q];
 +          --s_state[0];
 +          if (s_state[0] <= in->rbudget) s_state[4] = 1;
-+        }
-+      }
+         }
+       }
+-      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
 +      __syncthreads();
      }
--    // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
--    // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
--    // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
--    // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
--    if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
--      auto cost = [&](int R) {
--        return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
--                                : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
--      };
--      auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
--        int bq = -1;
--        float bv = 2.f;
--        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
--          if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
--        *v = bv;
--        return bq;
--      };
--      float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
--      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
--        if (sn[q] >= 0) {
--          etok += 1.f;
--          for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
 +    const bool bucket = s_state[1] > 0 && in->buckets.ms[0] > 0;
 +    const bool econ = bucket || (s_state[1] >= 2 && in->wlam > 0);
 +    if (econ || (in->rbudget > kDecodeRows && s_state[0] > kDecodeRows)) {
@@ -12116,11 +12096,7 @@ index 25ab450..570c666 100644
 +            s_flt[0] -= sbv[0];
 +            if (s_state[0] <= kDecodeRows) s_state[4] = 1;
 +          }
-         }
--      for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
--        const int q = low(&v);
--        if (q < 0 || v >= in->wsmin) break;
--        --sn[q], --rows, etok -= v;
++        }
 +        __syncthreads();
 +      }
 +      const int base_n = k < ops::kMaxSess ? sn[k] : -1;
@@ -12136,17 +12112,7 @@ index 25ab450..570c666 100644
 +        s_state[3] = 0;
 +        s_state[5] = ops::spec_body(rows);
 +        s_state[4] = (rows <= min_rows) ? 1 : 0;
-       }
--      int keep[ops::kMaxSess];
--      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
--      float best = etok / cost(rows);
--      for (float v; rows > kDecodeRows;) {
--        const int q = low(&v);
--        if (q < 0) break;
--        --sn[q], --rows, etok -= v;
--        if (etok / cost(rows) > best) {
--          best = etok / cost(rows);
--          for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
++      }
 +      __syncthreads();
 +      while (!s_state[4]) {
 +        find_min();
@@ -12177,10 +12143,9 @@ index 25ab450..570c666 100644
 +            }
 +            if (rows <= min_rows) s_state[4] = 1;
 +          }
-         }
++        }
 +        __syncthreads();
-       }
--      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
++      }
 +      if (k < ops::kMaxSess) sn[k] = base_n;
 +      __syncthreads();
 +      if (k == 0) {
@@ -12188,7 +12153,7 @@ index 25ab450..570c666 100644
 +        for (int i = 0; i < best_nd; ++i) --sn[s_drop_q[i]];
 +      }
 +      __syncthreads();
-     }
++    }
 +    (void)cap_n;
    }
    __syncthreads();
@@ -12688,12 +12653,27 @@ index 25ab450..570c666 100644
  
  // ---- B3: batch spec steps ----------------------------------------------------------------------------
  
+-void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
+-  spec_fill(in, mode, b.cfg);
+-  in.sbatch = 1;
+-  for (int k = 0; k < ops::kMaxSess; ++k) {
+-    const bool has = k < b.n;
+-    in.sess_on[k] = has && b.on[k] ? 1 : 0;
+-    in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
+-    in.scap[k] = has ? std::max(0, std::min(dspark::draft_rows_batch(), b.cap[k])) : 0;  // blk7: a batch pass's rows
+-    in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
+-    in.sthresh[k] = has ? b.thresh[k] : 0.f;
+-  }
+-  in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
+-  static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
+-  in.wsmin = wsmin;
 +static void batch_cost_curve(ops::StepIn& in) {
-+  static const std::array<float, 4> wc = [] {
-+    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
-+    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
-+    return c;
-+  }();
+   static const std::array<float, 4> wc = [] {
+     std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
+     if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
+     return c;
+   }();
+-  for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
 +  static const auto curve = [] {
 +    std::array<float, 6> c{};
 +    if (const char* e = getenv("DSGB10_WIDE_CONCAVE")) {
@@ -12728,17 +12708,16 @@ index 25ab450..570c666 100644
 +  return d_->store ? d_->in_h[step % ops::kInSlots].e_wait[1] : 0;
 +}
 +
- void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
-   spec_fill(in, mode, b.cfg);
-   in.sbatch = 1;
++void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
++  spec_fill(in, mode, b.cfg);
++  in.sbatch = 1;
 +  int active = 0;
 +  in.forced_next = b.forced_next;
 +  in.wlam = b.lam;
-   for (int k = 0; k < ops::kMaxSess; ++k) {
-     const bool has = k < b.n;
-     in.sess_on[k] = has && b.on[k] ? 1 : 0;
-     in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
--    in.scap[k] = has ? std::max(0, std::min(dspark::draft_rows_batch(), b.cap[k])) : 0;  // blk7: a batch pass's rows
++  for (int k = 0; k < ops::kMaxSess; ++k) {
++    const bool has = k < b.n;
++    in.sess_on[k] = has && b.on[k] ? 1 : 0;
++    in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
 +    in.forced[k] = in.sess_on[k] ? b.forced[k] : 0;
 +    in.forced_final[k] = in.sess_on[k] ? b.forced_final[k] : 0;
 +    active += ops::drafts_on(in, k);
@@ -12748,20 +12727,14 @@ index 25ab450..570c666 100644
 +      std::copy_n(b.copy_tok + off, in.forced[k], in.copy_tok + off);
 +    }
 +    in.scap[k] = has ? b.cap[k] : 0;
-     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
-     in.sthresh[k] = has ? b.thresh[k] : 0.f;
-   }
++    in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
++    in.sthresh[k] = has ? b.thresh[k] : 0.f;
++  }
 +  in.ndb = dspark::draft_rows_batch(active);
 +  for (int k = 0; k < b.n; ++k) in.scap[k] = std::min(in.ndb, in.scap[k]);
-   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
-   static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
-   in.wsmin = wsmin;
--  static const std::array<float, 4> wc = [] {
--    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
--    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
--    return c;
--  }();
--  for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
++  in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
++  static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
++  in.wsmin = wsmin;
 +  if (b.buckets.ms[0] > 0) in.buckets = b.buckets;
 +  else {
 +    in.buckets.ms[0] = 0;
@@ -13787,7 +13760,8 @@ index cfeb832..bf5d957 100644
 +      test(rows.empty() ? std::vector<int>{1, 6, 8, 128, 129, 144, 160, 192, 224, 256} : rows, o);
 +    } else if (w == "stage" || w == "stripe_pair" || w == "ag_fp8_pair" || w == "hc_fuse" || w == "bulk_pair" || w == "mix_pair") {
 +      if (o.mode != comm::Options::kRing) die("%s requires --mode ring", w.c_str());
-+      comm::Ring ring(o);
+       comm::Ring ring(o);
+-      bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);
 +      if (w == "ag_fp8_pair") test_ag_fp8(ring, rounds);
 +      else if (w == "stripe_pair") {
 +        if (rounds < 1) die("stripe_pair needs positive --rounds");
@@ -13799,8 +13773,7 @@ index cfeb832..bf5d957 100644
 +      const auto defaults = ag ? std::vector<int>{20, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256} : std::vector<int>{1, 6};
 +      for (int r : rows)
 +        if (r < 1 || r > (ag ? model::kMaxRows : model::kDecodeRows)) die("invalid %s rows %d", w.c_str(), r);
-       comm::Ring ring(o);
--      bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);
++      comm::Ring ring(o);
 +      bench(ring, rows.empty() ? defaults : rows, n, rounds, o.mode != comm::Options::kRing, ag);
      } else {
        die("unknown: %s", w.c_str());
@@ -16596,10 +16569,57 @@ index 0000000..64affda
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/ds41f-4xgx10-switchless/frontend/src/server.rs b/ds41f-4xgx10-switchless/frontend/src/server.rs
-index d69fdb7..5328c8d 100644
+index d69fdb7..02112ad 100644
 --- a/ds41f-4xgx10-switchless/frontend/src/server.rs
 +++ b/ds41f-4xgx10-switchless/frontend/src/server.rs
-@@ -750,7 +750,8 @@ impl Gen {
+@@ -128,7 +128,12 @@ impl App {
+ 
+ pub fn router(app: Arc<App>) -> Router {
+     let max_body = app.cfg.max_body_bytes;
+-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
++    let routes = Router::new()
++        .route("/health", get(health))
++        .route("/v1/models", get(models))
++        .route("/v1/chat/completions", post(chat))
++        .route("/tokenize", post(tokenize))
++        .route("/v1/tokenize", post(tokenize));
+     body_limit(routes, max_body).with_state(app)
+ }
+ 
+@@ -257,6 +262,32 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+ }
+ 
++async fn tokenize(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
++    if let Err(r) = check_auth(&app, &headers) {
++        return r;
++    }
++    let req: Value = match serde_json::from_slice(&body) {
++        Ok(v) => v,
++        Err(e) => return bad_request(format!("invalid JSON: {e}")),
++    };
++    let Some(text) = req
++        .get("prompt")
++        .or_else(|| req.get("content"))
++        .or_else(|| req.get("text"))
++        .and_then(Value::as_str)
++        .map(str::to_owned)
++    else {
++        return bad_request("expected string field 'prompt', 'content', or 'text'");
++    };
++    let app2 = app.clone();
++    let ids = match tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads)).await {
++        Ok(ids) => ids,
++        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("tokenize failed: {e}")),
++    };
++    let resp = json!({"count": ids.len(), "tokens": ids});
++    (StatusCode::OK, [("content-type", "application/json")], resp.to_string()).into_response()
++}
++
+ // ------------------------------------------------------------------ request → prompt
+ 
+ /// What the request asks for, with the prompt rendered.
+@@ -750,7 +781,8 @@ impl Gen {
                          Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                          _ => 0,
                      };
@@ -16609,7 +16629,7 @@ index d69fdb7..5328c8d 100644
                      let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                      let total = self.t0.elapsed().as_secs_f64();
                      let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
-@@ -802,7 +803,8 @@ impl Drop for Gen {
+@@ -802,7 +834,8 @@ impl Drop for Gen {
              // The client went away mid-request. A cancelled session keeps what it processed, of
              // which what we received is a prefix: still good for the conversation's next turn.
              self.app.engine.cancel(self.req_id);
@@ -16619,7 +16639,7 @@ index d69fdb7..5328c8d 100644
          }
      }
  }
-@@ -832,8 +834,15 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
+@@ -832,8 +865,15 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                  pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
              }
              pred.truncate(app2.cfg.prediction_max);
