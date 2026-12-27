@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# ghcr.io/sybil-solutions/vllm-dsv41-h200 (v2): DeepSeek-V4.1-Flash-1214 (official unmodified
+# ghcr.io/sybil-solutions/vllm-dsv41-h200 (v3): DeepSeek-V4.1-Flash-1214 (official unmodified
 # FP8/MXFP4 checkpoint, 524,288 ctx, 40L + 3L DSpark k=5, 384 MXFP4 experts) on 4x NVIDIA H200 NVL
 # (SM90, 141 GB HBM3e, TP4+EP4, NVLink).
 #
@@ -14,7 +14,7 @@ FROM docker.io/vllm/vllm-openai:nightly-5443de9e975463966b139b7d0432f074b3f0cfc2
 COPY sitecustomize.py /opt/dsv41-h200/sitecustomize.py
 
 RUN mkdir -p /root/.cache/deep_gemm && \
-    PYTHONPATH=/opt/dsv41-h200 python3 -c "import py_compile, sitecustomize, torch, vllm; assert sitecustomize.__file__ == '/opt/dsv41-h200/sitecustomize.py', sitecustomize.__file__; py_compile.compile('/opt/dsv41-h200/sitecustomize.py', doraise=True); print('DSV41_H200_V2_CPU_OK', torch.__version__, vllm.__version__)"
+    PYTHONPATH=/opt/dsv41-h200 python3 -c "import py_compile, sitecustomize, torch, vllm; assert sitecustomize.__file__ == '/opt/dsv41-h200/sitecustomize.py', sitecustomize.__file__; py_compile.compile('/opt/dsv41-h200/sitecustomize.py', doraise=True); print('DSV41_H200_V3_CPU_OK', torch.__version__, vllm.__version__)"
 
 ENV PYTHONPATH=/opt/dsv41-h200 \
     DG_JIT_CACHE_DIR=/root/.cache/deep_gemm \

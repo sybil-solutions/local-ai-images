@@ -3375,12 +3375,16 @@ def install_tp4_decode_indexer() -> bool:
             _dec_scratch[key] = buf
         return buf
 
+    _dec_min_seq = int(os.environ.get("VLLM_H200_TP4_DEC_IDX_MIN_SEQ", "16384"))
+
     def _decode_shard_params(meta):
         """Shared TP4 decode row-shard contract used identically by L2/8/14, L20, and L24..36."""
         if not isinstance(meta, DeepseekV32IndexerMetadata):
             return None
         decode = meta.decode
         if meta.num_prefills > 0 or meta.num_decodes == 0 or decode is None:
+            return None
+        if _dec_min_seq > 0 and int(getattr(meta, "max_seq_len", 0) or 0) < _dec_min_seq:
             return None
         try:
             tp_group = get_tp_group()
@@ -3457,7 +3461,7 @@ def install_tp4_decode_indexer() -> bool:
             and topk_indices_buffer[:rows].is_contiguous()
             and local_topk.is_contiguous()
         ):
-            pynccl.all_gather(topk_indices_buffer[:rows], local_topk)
+            pynccl.all_gather(topk_indices_buffer[:rows], local_topk, stream=torch.cuda.current_stream())
         else:
             gathered = tp_group._all_gather_out_place(local_topk, 0)
             topk_indices_buffer[:rows, :topk_tokens].copy_(gathered[:rows])
@@ -3465,6 +3469,8 @@ def install_tp4_decode_indexer() -> bool:
                 topk_indices_buffer[:rows, topk_tokens:] = -1
         if rows < num_tokens:
             topk_indices_buffer[rows:num_tokens] = -1
+
+    _no_coop_cand = os.environ.get("VLLM_H200_TP4_DEC_IDX_NO_COOP", "0").strip() == "1"
 
     def _patched_candidate_source(
         meta, num_tokens, kv_cache, q_fp8, weights, topk_tokens, head_dim,
@@ -3489,7 +3495,12 @@ def install_tp4_decode_indexer() -> bool:
             cands_loc = cands_loc.contiguous()
         nblocks = triton.cdiv(logits.shape[1], candidate_block_size)
         k_cand = int(cands_loc.shape[1])
-        if (nblocks % 4 == 0) and k_cand in (512, 1024, 2048):
+        if _no_coop_cand and fallback_select_cands is not None:
+            fallback_select_cands(
+                logits, None, row_lens_loc, k_cand, candidate_block_size,
+                cands_loc, 1, score_dtype=torch.float32,
+            )
+        elif (nblocks % 4 == 0) and k_cand in (512, 1024, 2048):
             if supports_cooperative_candidates(r_loc, nblocks, k_cand):
                 select_candidate_blocks_cooperative(logits, row_lens_loc, candidate_block_size, cands_loc)
             else:
@@ -3552,7 +3563,8 @@ def install_tp4_decode_indexer() -> bool:
             ("loc_tk", int(topk_indices_buffer.device.index or 0), r_pad, topk_tokens),
             (r_pad, topk_tokens), topk_indices_buffer.dtype, topk_indices_buffer.device,
         )
-        # Note: `_compact_consumer` doesn't receive `max_model_len` as an arg, derive from block_table width!
+        local_topk.fill_(-1)
+        # Derive width from block_table (guaranteed >= all seq_lens; exact bit-exactness)
         bt_max_len = int(decode.block_table.shape[1]) * int(kv_cache.shape[1])
         max_len_w = max(128, ((bt_max_len + 127) // 128) * 128)
         if candidate_block_size == 8 and k_cand == 2048 and head_dim == 128:
@@ -3596,6 +3608,74 @@ def install_tp4_decode_indexer() -> bool:
             )
         return True
 
+    _pf_cand_min_tok = int(os.environ.get("VLLM_H200_TP4_PF_CAND_MIN_TOKENS", "2048"))
+
+    def _resolve_pf_row_shard(attn_metadata, meta):
+        row_shard = PrefillRowShard.from_metadata(meta.prefill, meta.num_decode_tokens)
+        if row_shard is not None:
+            return row_shard
+        pf_toks = int(getattr(meta, "num_prefill_tokens", 0) or 0)
+        if pf_toks < _pf_cand_min_tok or torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            tp_group = get_tp_group()
+            tp_size = int(tp_group.world_size)
+            if tp_size < 2 or tp_group.device_communicator is None:
+                return None
+            tp_rank = int(get_tensor_model_parallel_rank())
+        except Exception:
+            return None
+        # 1) Reuse exact key-balanced row_shard_sizes computed by L2/L8/L14 for this identical step!
+        sizes = None
+        for other in attn_metadata.values():
+            if isinstance(other, DeepseekV32IndexerMetadata) and other.prefill is not None:
+                cand_sz = getattr(other.prefill, "row_shard_sizes", None)
+                if (
+                    cand_sz is not None
+                    and len(cand_sz) == tp_size
+                    and sum(cand_sz) == pf_toks
+                    and all(s > 0 for s in cand_sz)
+                ):
+                    sizes = list(cand_sz)
+                    break
+        if sizes is None:
+            # 2) Key-cost-weighted balanced split directly from meta.prefill.chunks (pure CPU ints, 0 GPU sync!)
+            chunks = getattr(meta.prefill, "chunks", None) or ()
+            if chunks:
+                # Approximate per-row key count linearly across each chunk [max(1, total_k - q_len) .. total_k]
+                costs = []
+                for ch in chunks:
+                    qn = int(ch.token_end) - int(ch.token_start)
+                    if qn <= 0:
+                        continue
+                    sk = max(qn, int(getattr(ch, "max_seqlen_k", 0) or getattr(ch, "total_seq_lens", qn)))
+                    k0 = max(1, sk - qn + 1)
+                    # Cumulative sum over this chunk's rows
+                    for j in range(qn):
+                        costs.append(k0 + j)
+                if len(costs) == pf_toks:
+                    cum = []
+                    acc = 0
+                    for c in costs:
+                        acc += c
+                        cum.append(acc)
+                    if acc > 0:
+                        import bisect
+                        bounds = [0]
+                        for r_i in range(1, tp_size):
+                            tgt = (acc * r_i) // tp_size
+                            bounds.append(bisect.bisect_left(cum, tgt))
+                        bounds.append(pf_toks)
+                        for r_i in range(1, tp_size):
+                            bounds[r_i] = max(bounds[r_i], bounds[r_i - 1] + 1)
+                        for r_i in range(tp_size - 1, 0, -1):
+                            bounds[r_i] = min(bounds[r_i], bounds[r_i + 1] - 1)
+                        sizes = [bounds[r_i + 1] - bounds[r_i] for r_i in range(tp_size)]
+        if sizes is None:
+            q_base, rem = divmod(pf_toks, tp_size)
+            sizes = [q_base + (1 if i < rem else 0) for i in range(tp_size)]
+        return PrefillRowShard(int(meta.num_decode_tokens), sizes, tp_rank)
+
     def _patched_sparse_attn_indexer(
         hidden_states, k_cache_prefix, kv_cache, q_quant, q_scale, k, weights,
         quant_block_size, scale_fmt, topk_tokens, head_dim, max_model_len, total_seq_lens,
@@ -3603,6 +3683,7 @@ def install_tp4_decode_indexer() -> bool:
         dense_mha_metadata_layer_name, use_fp4_cache=False, dcp_rank=0, dcp_world_size=1,
         cp_kv_cache_interleave_size=1, skip_topk_buffer_clear=False,
         candidate_blocks=None, candidate_block_size=0, candidate_write=False, topk_backend="auto",
+        logits_dtype=torch.float32, dcp_direct_topk_max_rows=0,
     ):
         # Hook #16: L2/L8/L14 pure-decode TP4 row-sharding
         if (
@@ -3649,8 +3730,8 @@ def install_tp4_decode_indexer() -> bool:
                         )
                     return topk_indices_buffer
         # Hook #17: L20/L24/L28/L32/L36 prefill (and mixed prefill+decode) TP4 PrefillRowShard!
-        # All 5 layers share L20.indexer.k_cache and its RowShardedPrefillMetadata -> rank `r` writes
-        # candidate_blocks[start:stop] at L20 and reads the exact same slice at L24..36 (zero cand comm!).
+        # All 5 layers share L20.indexer.k_cache and use identical key-balanced row_shard_sizes ->
+        # rank `r` writes candidate_blocks[start:stop] at L20 and reads the exact same slice at L24..36!
         if (
             enable_pf_cand
             and candidate_blocks is not None
@@ -3662,11 +3743,12 @@ def install_tp4_decode_indexer() -> bool:
                 layer_name = _resolve_layer_name(k_cache_prefix)
                 meta = attn_metadata.get(layer_name)
                 if isinstance(meta, DeepseekV32IndexerMetadata) and meta.prefill is not None:
-                    row_shard = PrefillRowShard.from_metadata(meta.prefill, meta.num_decode_tokens)
+                    row_shard = _resolve_pf_row_shard(attn_metadata, meta)
                     if row_shard is not None:
-                        attn_metadata[layer_name] = dataclasses.replace(
-                            meta, prefill=row_shard.narrow_prefill(meta.prefill)
-                        )
+                        narrowed_pf = row_shard.narrow_prefill(meta.prefill)
+                        if hasattr(narrowed_pf, "row_shard_sizes"):
+                            narrowed_pf = dataclasses.replace(narrowed_pf, row_shard_sizes=None)
+                        attn_metadata[layer_name] = dataclasses.replace(meta, prefill=narrowed_pf)
                         try:
                             orig_sparse_attn_indexer(
                                 hidden_states, k_cache_prefix, kv_cache, q_quant, q_scale, k, weights,
@@ -3676,6 +3758,7 @@ def install_tp4_decode_indexer() -> bool:
                                 cp_kv_cache_interleave_size, skip_topk_buffer_clear,
                                 candidate_blocks=candidate_blocks, candidate_block_size=candidate_block_size,
                                 candidate_write=candidate_write, topk_backend=topk_backend,
+                                logits_dtype=logits_dtype, dcp_direct_topk_max_rows=dcp_direct_topk_max_rows,
                             )
                         finally:
                             attn_metadata[layer_name] = meta
@@ -3697,6 +3780,7 @@ def install_tp4_decode_indexer() -> bool:
             cp_kv_cache_interleave_size, skip_topk_buffer_clear,
             candidate_blocks=candidate_blocks, candidate_block_size=candidate_block_size,
             candidate_write=candidate_write, topk_backend=topk_backend,
+            logits_dtype=logits_dtype, dcp_direct_topk_max_rows=dcp_direct_topk_max_rows,
         )
 
     if enable_dec:
