@@ -700,7 +700,7 @@ index e3ba829..c54eabf 100644
    // At most kDecodeGroup rows a session (attn.h DecodePrep: 16 would race on the carry). Without a table, the rows
    // are one session; with one, its builder checks.
 diff --git c/ds41f-4xgx10-switchless/engine/attn/sparse_attn.cu i/ds41f-4xgx10-switchless/engine/attn/sparse_attn.cu
-index 27acd42..862f3aa 100644
+index 27acd42..4b8146b 100644
 --- c/ds41f-4xgx10-switchless/engine/attn/sparse_attn.cu
 +++ i/ds41f-4xgx10-switchless/engine/attn/sparse_attn.cu
 @@ -4,6 +4,8 @@
@@ -2130,15 +2130,15 @@ index 27acd42..862f3aa 100644
 +  const Window win = win_at(a.win, r);
 +  const Compressed ckv = ckv_at(a.ckv, r);
 +  const int whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
-+  __shared__ unsigned live_mask;
-+  if (!tid) live_mask = whi - wlo >= kBlk ? 3u : 1u;
++  __shared__ unsigned long long live_mask;
++  if (!tid) live_mask = whi - wlo >= kBlk ? 3ull : 1ull;
 +  __syncthreads();
 +  for (int i = tid; i < a.kmax; i += 256) {
 +    bool valid = a.topk[(size_t)r * a.kmax + i] >= 0;
-+    if (__any_sync(0xffffffffu, valid) && !lane) atomicOr(&live_mask, 4u << (i / kBlk));
++    if (__any_sync(0xffffffffu, valid) && !lane) atomicOr(&live_mask, 4ull << (i / kBlk));
 +  }
 +  __syncthreads();
-+  const unsigned live = live_mask;
++  const unsigned long long live = live_mask;
 +
 +  const float2* tb = a.table + (size_t)p * 32;
 +  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
@@ -2173,8 +2173,8 @@ index 27acd42..862f3aa 100644
 +  uint2 c_pf[8];
 +  uint32_t e_pf[8];
 +
-+  for (unsigned rem = live; rem; rem &= rem - 1) {
-+    const int blk = __ffs(rem) - 1;
++  for (unsigned long long rem = live; rem; rem &= rem - 1) {
++    const int blk = __ffsll((long long)rem) - 1;
 +    if (blk < a.nwin && wlo + blk * kBlk > whi) continue;
 +    __syncthreads();
 +    if (blk < a.nwin) {
@@ -2412,11 +2412,11 @@ index 27acd42..862f3aa 100644
 +      o[i][3] = __fmul_rn(o[i][3], al1);
 +    }
 +    // Wave 58B: Prefetch BOTH next window block (keys 0..3 into idle c_pf/e_pf) AND next compressed block!
-+    const unsigned next_rem = rem & (rem - 1);
++    const unsigned long long next_rem = rem & (rem - 1);
 +    has_pf = false;
 +    has_win_pf = false;
 +    if (next_rem) {
-+      const int next_blk = __ffs(next_rem) - 1;
++      const int next_blk = __ffsll((long long)next_rem) - 1;
 +      if (next_blk >= a.nwin) {
 +        has_pf = true;
 +        kp_pf = -1;
@@ -2513,12 +2513,24 @@ index 27acd42..862f3aa 100644
      return true;
    }();
    (void)once;
-@@ -361,13 +2106,39 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows,
+@@ -351,7 +2096,7 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows,
+   a.q = q_pre;
+   a.pos = pos;
+   a.wb = wb;
+-  a.nwin = wb.lo || wb.hi ? kWinBlocksMax : kWinBlocks;
++  a.nwin = wb.hi ? kWinBlocksMax : kWinBlocks;
+   a.table = table;
+   a.win = win;
+   a.ckv = ckv;
+@@ -361,13 +2106,42 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows,
    a.scale = (float)std::pow(512.0, -0.5);
    a.nblocks = a.nwin + kmax / kBlk;
    splits = std::max(1, std::min(splits, a.nblocks));
 +  const int req_fm = attn_fast_mode();
-+  const bool fast_online = wide && (req_fm == 1 || req_fm == 3 || req_fm == 4 || req_fm == 5 || req_fm == 6) && rows >= 1 && a.nwin == 2 && kmax <= 512 && splits == a.nblocks;
++  static const int online_kmax6 = getenv("DSGB10_ATTN_ONLINE_KMAX") ? atoi(getenv("DSGB10_ATTN_ONLINE_KMAX")) : 2048;
++  static const int online_minr6 = getenv("DSGB10_ATTN_ONLINE_MINR") ? atoi(getenv("DSGB10_ATTN_ONLINE_MINR")) : 16;
++  const bool fm6_hi = (req_fm == 6) && kmax <= online_kmax6 && (kmax <= 512 || rows >= online_minr6);
++  const bool fast_online = wide && ((req_fm == 1 || req_fm == 3 || req_fm == 4 || req_fm == 5) && kmax <= 512 || fm6_hi) && rows >= 1 && a.nwin == 2 && splits == a.nblocks;
 +  wide = fast_online || (wide && rows >= 32 && a.nwin == 2 && kmax <= 512 && splits == a.nblocks &&
 +                         scratch.o && scratch.max_splits >= a.nblocks);
 +  if (wide) splits = 1;
@@ -2628,7 +2640,7 @@ index 46acaa2..dedb7e8 100644
    bool detail = false;
    std::vector<int> ctxs;
 diff --git c/ds41f-4xgx10-switchless/engine/comm/collectives.cu i/ds41f-4xgx10-switchless/engine/comm/collectives.cu
-index c4a823a..4fbfe9d 100644
+index c4a823a..c99ed0c 100644
 --- c/ds41f-4xgx10-switchless/engine/comm/collectives.cu
 +++ i/ds41f-4xgx10-switchless/engine/comm/collectives.cu
 @@ -1,7 +1,9 @@
@@ -3333,7 +3345,7 @@ index c4a823a..4fbfe9d 100644
    }
    CUDA_CHECK(cudaGetLastError());
  }
-@@ -494,25 +968,1354 @@ void reduce_scatter_f32(const DevChannel& ch, const float* in, float* out, size_
+@@ -494,25 +968,1369 @@ void reduce_scatter_f32(const DevChannel& ch, const float* in, float* out, size_
    CUDA_CHECK(cudaGetLastError());
  }
  
@@ -3607,7 +3619,7 @@ index c4a823a..4fbfe9d 100644
 +}
 +
 +// Wave 32: 48-SM parallel reduce-pack (100% SM occupancy at R=32..128, bit-exact identical to per-row loop).
-+template <bool BF, bool FP8>
++template <bool BF, bool FP8, bool FP16 = false>
 +__device__ __forceinline__ void bulk_reduce_pack_rows(const DevChannel& ch, uint64_t s, int rq, int q, int max_rows = 1000000) {
 +  constexpr int kDim = attn::kDim;  // 5120 = 160 * 32
 +  const int t = blockIdx.x * 640 + threadIdx.x;
@@ -3621,7 +3633,8 @@ index c4a823a..4fbfe9d 100644
 +    float f[8];
 +    if constexpr (BF) {
 +      const size_t off = ((size_t)ch.rank * q + elem) * 2;
-+      sum8_bf16(ch, s, off, f);
++      if constexpr (FP16) sum8_fp16(ch, s, off, f);
++      else sum8_bf16(ch, s, off, f);
 +    } else {
 +      const size_t off = ((size_t)ch.rank * q + elem) * 4;
 +      const float4 a0 = sum4_f32(ch, s, off);
@@ -3923,7 +3936,7 @@ index c4a823a..4fbfe9d 100644
 +  }
 +}
 +
-+template <bool BF, bool FP8, bool EAGER = false>
++template <bool BF, bool FP8, bool EAGER = false, bool FP16 = false>
 +__global__ void __launch_bounds__(640) bulk_rows_ovl_hc_norm_kernel(DevChannel ch, const uint4* in,
 +                                                                    int rq, int rows, attn::HcEpilogue hc,
 +                                                                    HcNormEpilogue ep) {
@@ -3943,7 +3956,7 @@ index c4a823a..4fbfe9d 100644
 +  // Preload norm_w[tid] into register while Reduce-Scatter travels!
 +  const uint4 wv = reinterpret_cast<const uint4*>(ep.norm_w)[tid];
 +  wait_all(ch, s);
-+  bulk_reduce_pack_rows<BF, FP8>(ch, s, rq, q, rows);
++  bulk_reduce_pack_rows<BF, FP8, FP16>(ch, s, rq, q, rows);
 +  post_grid(ch, s + 1, FP8 ? q + q / 32 : q * 2);
 +  // Local quarter k == ch.rank overlaps AllGather (s + 1) — valid for BOTH BF16 and F32 staging!
 +  int buf = 0;
@@ -4566,7 +4579,7 @@ index c4a823a..4fbfe9d 100644
 +
 +
 +void allreduce_bulk_rows_hc_norm(const DevChannel& ch, const void* in, bool bf16, attn::HcEpilogue hc,
-+                                 HcNormEpilogue hcn, int rows, bool fp8, cudaStream_t st, bool rs_fp8_staged) {
++                                 HcNormEpilogue hcn, int rows, bool fp8, cudaStream_t st, bool rs_fp8_staged, bool rs_fp16) {
 +  const int cols = attn::kDim;
 +  const int rq = (rows + 3) / 4;
 +  const size_t n_pad = (size_t)(4 * rq) * cols;
@@ -4630,15 +4643,29 @@ index c4a823a..4fbfe9d 100644
 +                                           BF ? "hc_norm_bf16_fp8" : "hc_norm_f32_fp8");
 +        bulk_rows_ovl_hc_norm_kernel<BF, true, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
 +      }
++    } else if constexpr (BF) {
++      if (rs_fp16) {
++        if (eager) {
++          static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<true, false, true, true>, 640, "hc_norm_fp16_bf16_eager");
++          bulk_rows_ovl_hc_norm_kernel<true, false, true, true><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++        } else {
++          static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<true, false, false, true>, 640, "hc_norm_fp16_bf16");
++          bulk_rows_ovl_hc_norm_kernel<true, false, false, true><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++        }
++      } else if (eager) {
++        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<true, false, true, false>, 640, "hc_norm_bf16_bf16_eager");
++        bulk_rows_ovl_hc_norm_kernel<true, false, true, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++      } else {
++        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<true, false, false, false>, 640, "hc_norm_bf16_bf16");
++        bulk_rows_ovl_hc_norm_kernel<true, false, false, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++      }
 +    } else {
 +      if (eager) {
-+        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<BF, false, true>, 640,
-+                                           BF ? "hc_norm_bf16_bf16_eager" : "hc_norm_f32_bf16_eager");
-+        bulk_rows_ovl_hc_norm_kernel<BF, false, true><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<false, false, true, false>, 640, "hc_norm_f32_bf16_eager");
++        bulk_rows_ovl_hc_norm_kernel<false, false, true, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
 +      } else {
-+        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<BF, false, false>, 640,
-+                                           BF ? "hc_norm_bf16_bf16" : "hc_norm_f32_bf16");
-+        bulk_rows_ovl_hc_norm_kernel<BF, false, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
++        static const int cta = safe_ar_cta(bulk_rows_ovl_hc_norm_kernel<false, false, false, false>, 640, "hc_norm_f32_bf16");
++        bulk_rows_ovl_hc_norm_kernel<false, false, false, false><<<cta, 640, 0, st>>>(ch, (const uint4*)in, rq, rows, hc, hcn);
 +      }
 +    }
 +  };
@@ -4691,7 +4718,7 @@ index c4a823a..4fbfe9d 100644
  void reduce_scatter_bulk_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n,
                                cudaStream_t st, int blocks) {
    if (n * 2 % 64) die("comm: bulk reduce-scatter of %zu bytes (a multiple of 64)", n * 2);
-@@ -543,8 +2346,15 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
+@@ -543,8 +2361,15 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
      a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
      a.off[g + 1] = a.off[g] + segs[g].bytes;
    }
@@ -4709,7 +4736,7 @@ index c4a823a..4fbfe9d 100644
    CUDA_CHECK(cudaGetLastError());
  }
  
-@@ -561,7 +2371,16 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
+@@ -561,7 +2386,16 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
      a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
    }
    blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
@@ -4728,7 +4755,7 @@ index c4a823a..4fbfe9d 100644
  }
  
 diff --git c/ds41f-4xgx10-switchless/engine/comm/collectives.h i/ds41f-4xgx10-switchless/engine/comm/collectives.h
-index 5504fb2..92efbe0 100644
+index 5504fb2..e2de499 100644
 --- c/ds41f-4xgx10-switchless/engine/comm/collectives.h
 +++ i/ds41f-4xgx10-switchless/engine/comm/collectives.h
 @@ -6,8 +6,32 @@
@@ -4754,7 +4781,7 @@ index 5504fb2..92efbe0 100644
 +void allreduce_bulk_rows_hc(const DevChannel&, const void* in, bool bf16, attn::HcEpilogue hc,
 +                            int rows, bool fp8, cudaStream_t);
 +void allreduce_bulk_rows_hc_norm(const DevChannel&, const void* in, bool bf16, attn::HcEpilogue hc,
-+                                 HcNormEpilogue hcn, int rows, bool fp8, cudaStream_t, bool rs_fp8_staged = false);
++                                 HcNormEpilogue hcn, int rows, bool fp8, cudaStream_t, bool rs_fp8_staged = false, bool rs_fp16 = false);
 +
 +// Like the corresponding bulk reductions, with null input for staged data.
 +// Gather directly into the residual stream and its BF16 collapse.
@@ -5141,10 +5168,18 @@ index 4e71565..8b198c2 100644
    // them: {rank}, ~/)
    std::string weights, hashmap, engram, spill;
 diff --git c/ds41f-4xgx10-switchless/engine/comm/ring_dev.cuh i/ds41f-4xgx10-switchless/engine/comm/ring_dev.cuh
-index 81fdbf4..f9f2f8e 100644
+index 81fdbf4..1c9481f 100644
 --- c/ds41f-4xgx10-switchless/engine/comm/ring_dev.cuh
 +++ i/ds41f-4xgx10-switchless/engine/comm/ring_dev.cuh
-@@ -167,21 +167,58 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
+@@ -20,6 +20,7 @@
+ // block must run).
+ #pragma once
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
+ #include <type_traits>
+ 
+ #include "comm/ring.h"
+@@ -167,21 +168,101 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
  
  // Fixed-order sum of the 16-byte chunk at byte offset off: ((c0 + c1) + c2) + c3 in fp32.
  __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
@@ -5166,6 +5201,49 @@ index 81fdbf4..f9f2f8e 100644
      for (int j = 0; j < 8; j++) out[j] += f[j];
    }
  }
++__device__ __forceinline__ void fp16x8_to_f32(uint4 v, float f[8]) {
++  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++  for (int j = 0; j < 4; j++) {
++    const float2 p = __half22float2(*reinterpret_cast<const __half2*>(&w[j]));
++    f[2 * j] = p.x;
++    f[2 * j + 1] = p.y;
++  }
++}
++
++__device__ __forceinline__ void sum8_fp16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
++  uint4 v[kRanks];
++#pragma unroll
++  for (int k = 0; k < kRanks; k++) {
++    const uint8_t* p = src(ch, s, k) + off;
++    v[k] = (k == ch.rank) ? *reinterpret_cast<const uint4*>(p) : ld_cv16(p);
++  }
++  fp16x8_to_f32(v[0], out);
++#pragma unroll
++  for (int k = 1; k < kRanks; k++) {
++    float f[8];
++    fp16x8_to_f32(v[k], f);
++#pragma unroll
++    for (int j = 0; j < 8; j++) out[j] += f[j];
++  }
++}
++
++__device__ __forceinline__ void sum8_fp16_local(const DevChannel& ch, uint64_t s, size_t off, uint4 local_val, float out[8]) {
++  uint4 v[kRanks];
++#pragma unroll
++  for (int k = 0; k < kRanks; k++) {
++    v[k] = (k == ch.rank) ? local_val : ld_cv16(src(ch, s, k) + off);
++  }
++  fp16x8_to_f32(v[0], out);
++#pragma unroll
++  for (int k = 1; k < kRanks; k++) {
++    float f[8];
++    fp16x8_to_f32(v[k], f);
++#pragma unroll
++    for (int j = 0; j < 8; j++) out[j] += f[j];
++  }
++}
++
  __device__ __forceinline__ float4 sum4_f32(const DevChannel& ch, uint64_t s, size_t off) {
 -  uint4 v = ld_cv16(src(ch, s, 0) + off);
 +  uint4 v[kRanks];
@@ -5253,7 +5331,7 @@ index f326af3..c0e606e 100644
    for (size_t np = 4; np <= 5; ++np) {
      const int cols = 1280, ld = 5120, c0 = 1280, blocks = 8;
 diff --git c/ds41f-4xgx10-switchless/engine/dspark/dspark.cu i/ds41f-4xgx10-switchless/engine/dspark/dspark.cu
-index 560aaee..c9d006b 100644
+index 560aaee..375d959 100644
 --- c/ds41f-4xgx10-switchless/engine/dspark/dspark.cu
 +++ i/ds41f-4xgx10-switchless/engine/dspark/dspark.cu
 @@ -6,8 +6,10 @@
@@ -6626,7 +6704,7 @@ index 560aaee..c9d006b 100644
  }
  
  // wide64, the one-pass drafter: every entry's rows in one pass (up to kWideEnts entries, kWideRows rows), the dense
-@@ -1449,37 +1947,110 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
+@@ -1449,37 +1947,111 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
  // once per 3. decode_prep runs in calls of 3 entries (its 16 rows); everything else takes the pass's rows at once.
  // Each row is still its own (no cross-row sums), within ~1 ulp of the 15-row pass: the drafts may differ, the
  // tokens of a spec decode cannot (the target verifies every one).
@@ -6635,8 +6713,9 @@ index 560aaee..c9d006b 100644
    Buf& b = *b_;
 -  const int ndb = draft_rows_batch(), brows = batch_rows();
 +  static const int chain_nd1 = getenv("DSGB10_DRAFT_CHAIN") ? atoi(getenv("DSGB10_DRAFT_CHAIN")) : 0;
++  static const int chain_max_s = getenv("DSGB10_DRAFT_CHAIN_MAX_S") ? atoi(getenv("DSGB10_DRAFT_CHAIN_MAX_S")) : 0;
 +  static const bool chain_kv = getenv("DSGB10_DRAFT_CHAIN_KV") && atoi(getenv("DSGB10_DRAFT_CHAIN_KV")) != 0;
-+  if (chain_off == 0 && kv_pre_in == 0 && chain_nd1 >= 3 && p.nd > chain_nd1) {
++  if (chain_off == 0 && kv_pre_in == 0 && chain_nd1 >= 3 && p.nd > chain_nd1 && (chain_max_s <= 0 || p.n <= chain_max_s)) {
 +    int prev_nd = 0;
 +    for (int off = 0; off < p.nd; ) {
 +      const int cur_nd = std::min(chain_nd1, p.nd - off);
@@ -6752,7 +6831,7 @@ index 560aaee..c9d006b 100644
        const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
        dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
      } else {
-@@ -1487,12 +2058,24 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
+@@ -1487,12 +2059,24 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
          dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
                        w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb) + (size_t)r0 * 8192, cqb, s);
      }
@@ -6780,7 +6859,7 @@ index 560aaee..c9d006b 100644
      } else {
        for (int r0 = 0; r0 < R; r0 += brows) {
          const int m = std::min(brows, R - r0);
-@@ -1502,20 +2085,88 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
+@@ -1502,20 +2086,88 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                        bf(b.bpart) + (size_t)r0 * kDim, cob, s);
        }
      }
@@ -6881,7 +6960,7 @@ index 560aaee..c9d006b 100644
  }
  
  // ---- EXPERIMENT, bench only: the probe --------------------------------------------------------------------------
-@@ -1532,9 +2183,9 @@ void Draft::enable_probe() {
+@@ -1532,9 +2184,9 @@ void Draft::enable_probe() {
    };
    for (int pass = 0; pass < 2; ++pass) {
      off = 0;
@@ -6894,7 +6973,7 @@ index 560aaee..c9d006b 100644
      if (pass == 0) {
        CUDA_CHECK(cudaMalloc(&b.probe_arena, off));
        CUDA_CHECK(cudaMemset(b.probe_arena, 0, off));
-@@ -1558,10 +2209,10 @@ void Draft::probe(const int* path, cudaStream_t s) {
+@@ -1558,10 +2210,10 @@ void Draft::probe(const int* path, cudaStream_t s) {
             true, j, (const int*)ids_, (const Cand*)b.gcand, (const int*)b.pr_forced, w_.markov_embed,
             w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.pr_dl, nullptr,
             b.pr_emb, b.cta, b.pr_cand, b.counter, vbase, (const int*)nullptr, (const NoiseSamp*)nullptr,
@@ -8802,7 +8881,7 @@ index 0000000..dddfd82
 +
 +}  // namespace dsk
 diff --git c/ds41f-4xgx10-switchless/engine/kernels/dsk.h i/ds41f-4xgx10-switchless/engine/kernels/dsk.h
-index 79082da..3ebcb3b 100644
+index 79082da..160cf4c 100644
 --- c/ds41f-4xgx10-switchless/engine/kernels/dsk.h
 +++ i/ds41f-4xgx10-switchless/engine/kernels/dsk.h
 @@ -149,8 +149,8 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float
@@ -8858,7 +8937,7 @@ index 79082da..3ebcb3b 100644
  // ---- norm_router.cu
  // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
  // with q/s non-null also act_quant(y) into them.
-@@ -188,7 +208,7 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
+@@ -188,17 +208,40 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
  // order set by the thread count (common.cuh rmsnorm_scale), so with the thread count of a fused kernel (32 * wn * wk of
  // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.
  void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
@@ -8867,7 +8946,11 @@ index 79082da..3ebcb3b 100644
  // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
  // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
  void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-@@ -199,6 +219,29 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int*
+-                 cudaStream_t st);
++                 cudaStream_t st, bool allow_topp = false);
+ // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
+ // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
+ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
                       int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
  // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
  
@@ -8960,7 +9043,7 @@ index 79082da..3ebcb3b 100644
  };
  void prefill_tuning(const PrefillTuning& t);
  // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
-@@ -339,10 +401,34 @@ void prefill_tuning(const PrefillTuning& t);
+@@ -339,10 +401,35 @@ void prefill_tuning(const PrefillTuning& t);
  // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
  void prefill_tune_env(int rank);
  void prefill_tune_poll();
@@ -8989,6 +9072,7 @@ index 79082da..3ebcb3b 100644
 +  int down_pipe = -1;  // -1 follows DSGB10_MOE_DOWN_PIPE
 +  bool compact = false;  // pack [M,cols] for striped all-reduce
 +  bool stage_bf16 = false;
++  bool stage_fp16 = false;
 +  bool stage_fp8 = false;  // round the final local sum for staging or compact scratch
 +  int picks = kTopK;  // 3 for compact draft rows, 6 for target and legacy
 +  int short_long = -1, up_tight = -1;  // paired overrides, identical across phases
@@ -9388,7 +9472,7 @@ index f55c9b2..0db894e 100644
  }
  
 diff --git c/ds41f-4xgx10-switchless/engine/kernels/norm_router.cu i/ds41f-4xgx10-switchless/engine/kernels/norm_router.cu
-index 676094a..e4a90fb 100644
+index 676094a..ec3e16a 100644
 --- c/ds41f-4xgx10-switchless/engine/kernels/norm_router.cu
 +++ i/ds41f-4xgx10-switchless/engine/kernels/norm_router.cu
 @@ -1,5 +1,7 @@
@@ -9399,7 +9483,7 @@ index 676094a..e4a90fb 100644
  #include "common/check.h"
  #include "kernels/common.cuh"
  #include "kernels/dsk.h"
-@@ -16,10 +18,62 @@ __global__ void __launch_bounds__(1024) k_rmsnorm(const __nv_bfloat16* __restric
+@@ -16,13 +18,66 @@ __global__ void __launch_bounds__(1024) k_rmsnorm(const __nv_bfloat16* __restric
    const size_t row = blockIdx.x;
    pdl_launch_dependents();
    pdl_wait();
@@ -9462,8 +9546,21 @@ index 676094a..e4a90fb 100644
 +
  // One warp per row.
  __global__ void k_router_topk(const float* __restrict__ logits, const float* __restrict__ bias, int E, int M,
-                               int* __restrict__ idx, float* __restrict__ wts, float route_scale) {
-@@ -62,8 +116,644 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
+-                              int* __restrict__ idx, float* __restrict__ wts, float route_scale) {
++                              int* __restrict__ idx, float* __restrict__ wts, float route_scale,
++                              float topp, int mink) {
+   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+   pdl_launch_dependents();
+   pdl_wait();
+@@ -30,6 +85,7 @@ __global__ void k_router_topk(const float* __restrict__ logits, const float* __r
+   int id;
+   float wv;
+   router_row(logits + (size_t)warp * E, bias, E, route_scale, id, wv);
++  if (topp > 0.f) apply_topp_warp(id, wv, route_scale, topp, mink);
+   if (lane < kTopK) idx[warp * kTopK + lane] = id, wts[warp * kTopK + lane] = wv;
+ }
+ 
+@@ -62,8 +118,714 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
    }
  }
  
@@ -9594,6 +9691,7 @@ index 676094a..e4a90fb 100644
 +  int solo_cap = 0;
 +  int edge_min = 0;
 +  bool tier_scale = false;
++  int drop_tail = 0;
 +
 +  __device__ int live() const { return rows ? min(max(*rows, 1), M) : M; }
 +  __device__ bool solo() const { return !(solo_cap > 0 && M >= 4) && sess && sess[live() - 1] == sess[0]; }
@@ -9675,7 +9773,7 @@ index 676094a..e4a90fb 100644
 +  CapScratch* s = a.opt.scratch;
 +  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
 +  if (t < 16) s->mask[t] = 0;
-+  const bool need_ns = (a.tier_u[0] > 0 || a.adapt_per > 0) && a.sess && (a.adapt_edge || a.opt.allow_topp);
++  const bool need_ns = (a.u < a.E) && (a.tier_u[0] > 0 || a.adapt_per > 0) && a.sess && (a.adapt_edge || a.opt.allow_topp);
 +  if (need_ns) {
 +    const int lv = a.live();
 +    int lns = 0;
@@ -9767,7 +9865,8 @@ index 676094a..e4a90fb 100644
 +  const CapScratch* s = a.opt.scratch;
 +  const int e = lane < a.kp ? s->ids[r][lane] : 0;
 +  const float raw = lane < a.kp ? s->raw[r][lane] : 0.f;
-+  unsigned bits = __ballot_sync(0xffffffffu, lane < a.kp &&
++  const int cand_lim = (a.drop_tail > 0 && a.opt.picks == kTopK) ? a.opt.picks : a.kp;
++  unsigned bits = __ballot_sync(0xffffffffu, lane < cand_lim &&
 +      ((a.soft && !lane) || (s->mask[e >> 5] & (1u << (e & 31)))));
 +  int id = 0, n = 0;
 +  float score = 0.f;
@@ -9777,36 +9876,68 @@ index 676094a..e4a90fb 100644
 +    float w = __shfl_sync(0xffffffffu, raw, src);
 +    if (lane == n) id = pick, score = w;
 +  }
-+  if (n < a.opt.picks) {
-+    // Cache the hot tail once per warp, excluding all candidates above
-+    // the KP cutoff. Reuse it for every missing pick.
-+    const int last = __shfl_sync(0xffffffffu, e, a.kp - 1);
-+    const float limit = __shfl_sync(0xffffffffu, raw, a.kp - 1) + a.bias[last];
-+    float keys[16];
-+    int ids[16];
-+#pragma unroll
-+    const int ue = s->u_eff;
-+    for (int j = 0; j < 16; ++j) {
-+      const int i = lane + 32 * j, h = i < ue ? s->hot[i] : a.E;
-+      const float key = i < ue ? route_raw(a.logits[r * a.E + h]) + a.bias[h] : -INFINITY;
-+      ids[j] = h;
-+      keys[j] = key < limit || (key == limit && h > last) ? key : -INFINITY;
-+    }
-+    for (; n < a.opt.picks; ++n) {
++  float wout = 0.f;
++  if (a.drop_tail > 0 && a.opt.picks == kTopK) {
++    // Wave 66: Hot-set masked true-top-6 (zero garbage replacement!).
++    // If n==0 (rare: none of top-6 in hot set), pick single best hot expert so sum > 0.
++    if (n == 0) {
++      const int ue = s->u_eff;
 +      int pick = a.E;
 +      float best = -INFINITY;
-+#pragma unroll
-+      for (int j = 0; j < 16; ++j)
-+        if (keys[j] > best || (keys[j] == best && ids[j] < pick)) pick = ids[j], best = keys[j];
++      for (int j = 0; j < 16; ++j) {
++        const int i = lane + 32 * j;
++        if (i < ue) {
++          const int h = s->hot[i];
++          const float key = route_raw(a.logits[r * a.E + h]) + a.bias[h];
++          if (key > best || (key == best && h < pick)) pick = h, best = key;
++        }
++      }
 +      pick = best_expert(best, pick);
-+#pragma unroll
-+      for (int j = 0; j < 16; ++j)
-+        if (ids[j] == pick) keys[j] = -INFINITY;
-+      if (lane == n) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++      if (lane == 0) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++      n = 1;
 +    }
++    const float sum_keep = cap_sum(score, a.opt.picks);
++    const float sum_orig = (a.drop_tail == 2) ? cap_sum(raw, a.opt.picks) : sum_keep;
++    const float denom = (a.drop_tail == 2 && n >= 2) ? sum_orig : sum_keep;
++    const int id0 = __shfl_sync(0xffffffffu, id, 0);
++    if (lane < n) {
++      wout = score / denom * a.scale;
++    } else if (lane < a.opt.picks) {
++      id = id0;
++      wout = 0.f;
++    }
++  } else {
++    if (n < a.opt.picks) {
++      // Cache the hot tail once per warp, excluding all candidates above
++      // the KP cutoff. Reuse it for every missing pick.
++      const int last = __shfl_sync(0xffffffffu, e, a.kp - 1);
++      const float limit = __shfl_sync(0xffffffffu, raw, a.kp - 1) + a.bias[last];
++      float keys[16];
++      int ids[16];
++#pragma unroll
++      const int ue = s->u_eff;
++      for (int j = 0; j < 16; ++j) {
++        const int i = lane + 32 * j, h = i < ue ? s->hot[i] : a.E;
++        const float key = i < ue ? route_raw(a.logits[r * a.E + h]) + a.bias[h] : -INFINITY;
++        ids[j] = h;
++        keys[j] = key < limit || (key == limit && h > last) ? key : -INFINITY;
++      }
++      for (; n < a.opt.picks; ++n) {
++        int pick = a.E;
++        float best = -INFINITY;
++#pragma unroll
++        for (int j = 0; j < 16; ++j)
++          if (keys[j] > best || (keys[j] == best && ids[j] < pick)) pick = ids[j], best = keys[j];
++        pick = best_expert(best, pick);
++#pragma unroll
++        for (int j = 0; j < 16; ++j)
++          if (ids[j] == pick) keys[j] = -INFINITY;
++        if (lane == n) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++      }
++    }
++    const float sum = cap_sum(score, a.opt.picks);
++    wout = lane < a.opt.picks ? score / sum * a.scale : 0.f;
 +  }
-+  const float sum = cap_sum(score, a.opt.picks);
-+  float wout = lane < a.opt.picks ? score / sum * a.scale : 0.f;
 +  if (a.opt.picks == kTopK && a.opt.allow_topp && a.topp > 0.f)
 +    apply_topp_warp(id, wout, a.scale, a.topp, a.mink);
 +  const int base = row * a.opt.stride;
@@ -9846,7 +9977,7 @@ index 676094a..e4a90fb 100644
 +  const int lv = a.live();
 +  if (tid == 0) {
 +    int ue = a.u;
-+    if ((a.tier_u[0] > 0 || a.adapt_per > 0) && a.sess && (a.adapt_edge || a.opt.allow_topp)) {
++    if (a.u < a.E && (a.tier_u[0] > 0 || a.adapt_per > 0) && a.sess && (a.adapt_edge || a.opt.allow_topp)) {
 +      int ns = 1, prev = a.sess[0];
 +      for (int r = 1; r < lv; ++r) {
 +        const int cur = a.sess[r];
@@ -9960,7 +10091,8 @@ index 676094a..e4a90fb 100644
 +    const int r = min(row, lv - 1);
 +    const int e = lane < a.kp ? s_ids[r][lane] : 0;
 +    const float raw = lane < a.kp ? s_raw[r][lane] : 0.f;
-+    unsigned bits = __ballot_sync(0xffffffffu, lane < a.kp &&
++    const int cand_lim = (a.drop_tail > 0 && a.opt.picks == kTopK) ? a.opt.picks : a.kp;
++    unsigned bits = __ballot_sync(0xffffffffu, lane < cand_lim &&
 +        ((a.soft && !lane) || (s_mask[e >> 5] & (1u << (e & 31)))));
 +    int id = 0, n = 0;
 +    float score = 0.f;
@@ -9970,33 +10102,62 @@ index 676094a..e4a90fb 100644
 +      float w = __shfl_sync(0xffffffffu, raw, src);
 +      if (lane == n) id = pick, score = w;
 +    }
-+    if (n < a.opt.picks) {
-+      const int last = __shfl_sync(0xffffffffu, e, a.kp - 1);
-+      const float limit = __shfl_sync(0xffffffffu, raw, a.kp - 1) + a.bias[last];
-+      float keys[16];
-+      int ids[16];
-+#pragma unroll
-+      for (int j = 0; j < 16; ++j) {
-+        const int i = lane + 32 * j, h = i < ue ? s_hot[i] : a.E;
-+        const float key = i < ue ? route_raw(a.logits[r * a.E + h]) + a.bias[h] : -INFINITY;
-+        ids[j] = h;
-+        keys[j] = key < limit || (key == limit && h > last) ? key : -INFINITY;
-+      }
-+      for (; n < a.opt.picks; ++n) {
++    float wout = 0.f;
++    if (a.drop_tail > 0 && a.opt.picks == kTopK) {
++      if (n == 0) {
 +        int pick = a.E;
 +        float best = -INFINITY;
-+#pragma unroll
-+        for (int j = 0; j < 16; ++j)
-+          if (keys[j] > best || (keys[j] == best && ids[j] < pick)) pick = ids[j], best = keys[j];
++        for (int j = 0; j < 16; ++j) {
++          const int i = lane + 32 * j;
++          if (i < ue) {
++            const int h = s_hot[i];
++            const float key = route_raw(a.logits[r * a.E + h]) + a.bias[h];
++            if (key > best || (key == best && h < pick)) pick = h, best = key;
++          }
++        }
 +        pick = best_expert(best, pick);
-+#pragma unroll
-+        for (int j = 0; j < 16; ++j)
-+          if (ids[j] == pick) keys[j] = -INFINITY;
-+        if (lane == n) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++        if (lane == 0) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++        n = 1;
 +      }
++      const float sum_keep = cap_sum(score, a.opt.picks);
++      const float sum_orig = (a.drop_tail == 2) ? cap_sum(raw, a.opt.picks) : sum_keep;
++      const float denom = (a.drop_tail == 2 && n >= 2) ? sum_orig : sum_keep;
++      const int id0 = __shfl_sync(0xffffffffu, id, 0);
++      if (lane < n) {
++        wout = score / denom * a.scale;
++      } else if (lane < a.opt.picks) {
++        id = id0;
++        wout = 0.f;
++      }
++    } else {
++      if (n < a.opt.picks) {
++        const int last = __shfl_sync(0xffffffffu, e, a.kp - 1);
++        const float limit = __shfl_sync(0xffffffffu, raw, a.kp - 1) + a.bias[last];
++        float keys[16];
++        int ids[16];
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++          const int i = lane + 32 * j, h = i < ue ? s_hot[i] : a.E;
++          const float key = i < ue ? route_raw(a.logits[r * a.E + h]) + a.bias[h] : -INFINITY;
++          ids[j] = h;
++          keys[j] = key < limit || (key == limit && h > last) ? key : -INFINITY;
++        }
++        for (; n < a.opt.picks; ++n) {
++          int pick = a.E;
++          float best = -INFINITY;
++#pragma unroll
++          for (int j = 0; j < 16; ++j)
++            if (keys[j] > best || (keys[j] == best && ids[j] < pick)) pick = ids[j], best = keys[j];
++          pick = best_expert(best, pick);
++#pragma unroll
++          for (int j = 0; j < 16; ++j)
++            if (ids[j] == pick) keys[j] = -INFINITY;
++          if (lane == n) id = pick, score = route_raw(a.logits[r * a.E + pick]);
++        }
++      }
++      const float sum = cap_sum(score, a.opt.picks);
++      wout = lane < a.opt.picks ? score / sum * a.scale : 0.f;
 +    }
-+    const float sum = cap_sum(score, a.opt.picks);
-+    float wout = lane < a.opt.picks ? score / sum * a.scale : 0.f;
 +    if (a.opt.picks == kTopK && a.opt.allow_topp && a.topp > 0.f)
 +      apply_topp_warp(id, wout, a.scale, a.topp, a.mink);
 +    const int base = row * a.opt.stride;
@@ -10039,6 +10200,11 @@ index 676094a..e4a90fb 100644
 +      M < 1 || M > 12288 || E > 512 || u < opt.picks || u > E || k0 < 1 || k0 > kTopK ||
 +      kp < kTopK || kp > 16 || kp > E || (sess && !rows))
 +    die("router_topk_oea_cap: M=%d E=%d U=%d K0=%d KP=%d", M, E, u, k0, kp);
++  // Wave 70A: Exact uncapped layer (u >= E) fast path — skip 3-kernel top-16 voting/sorting!
++  if (u >= E && opt.picks == kTopK && opt.stride == kTopK) {
++    router_topk(logits, bias, M, E, idx, wts, scale, st, opt.allow_topp);
++    return;
++  }
 +  static const auto adapt = [] {
 +    struct A { int base = 0, per = 0, min_u = 6; } r;
 +    if (const char* e = std::getenv("DSGB10_OEA_CAP_ADAPT")) {
@@ -10081,7 +10247,8 @@ index 676094a..e4a90fb 100644
 +               {opt.picks == kTopK ? tiers.u[0] : 0, tiers.u[1], tiers.u[2], tiers.u[3]},
 +               opt.picks == kTopK && getenv("DSGB10_OEA_SOLO_CAP") ? atoi(getenv("DSGB10_OEA_SOLO_CAP")) : 0,
 +               opt.picks == kTopK && getenv("DSGB10_OEA_EDGE_MIN") ? atoi(getenv("DSGB10_OEA_EDGE_MIN")) : 0,
-+               opt.picks == kTopK && getenv("DSGB10_OEA_TIER_SCALE") && atoi(getenv("DSGB10_OEA_TIER_SCALE")) != 0};
++               opt.picks == kTopK && getenv("DSGB10_OEA_TIER_SCALE") && atoi(getenv("DSGB10_OEA_TIER_SCALE")) != 0,
++               opt.picks == kTopK && getenv("DSGB10_OEA_DROP_TAIL") ? atoi(getenv("DSGB10_OEA_DROP_TAIL")) : 0};
 +    static const bool cap_fused = getenv("DSGB10_OEA_CAP_FUSED") && atoi(getenv("DSGB10_OEA_CAP_FUSED")) != 0;
 +    if (cap_fused && M <= 256 && E <= 512 && kp <= 16) {
 +      launch_pdl(k_cap_fused_1cta, dim3(1), dim3(1024), 0, st, true, a);
@@ -10108,7 +10275,7 @@ index 676094a..e4a90fb 100644
  void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
                       int kp, cudaStream_t st, const int* sess, const int* rows) {
    if (E > 512 || k0 < 1 || k0 >= kTopK || kp < kTopK || kp > 16) die("router_topk_oea: E=%d k0=%d kp=%d", E, k0, kp);
-@@ -71,8 +761,13 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int*
+@@ -71,15 +833,31 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int*
  }
  
  void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
@@ -10123,11 +10290,36 @@ index 676094a..e4a90fb 100644
    launch_pdl(k_rmsnorm, dim3(M), dim3(threads ? threads : D / 8), 0, st, true, x, w, D, eps, y, q, s);
  }
  
+ void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
+-                 cudaStream_t st) {
++                 cudaStream_t st, bool allow_topp) {
+   if (E > 512) die("router_topk: E=%d", E);
+-  launch_pdl(k_router_topk, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale);
++  static const auto moe_topp = [] {
++    struct T { float p = 0.f; int mk = kTopK; } r;
++    if (const char* e = getenv("DSGB10_MOE_TOPP")) {
++      float p = 0.f; int mk = kTopK;
++      if (sscanf(e, "%f,%d", &p, &mk) >= 1 && p > 0.f && p < 1.f && mk >= 1 && mk <= kTopK)
++        r.p = p, r.mk = mk;
++    }
++    return r;
++  }();
++  const float tp = allow_topp ? moe_topp.p : 0.f;
++  const int mk = allow_topp ? moe_topp.mk : kTopK;
++  launch_pdl(k_router_topk, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale, tp, mk);
+ }
+ 
+ }  // namespace dsk
 diff --git c/ds41f-4xgx10-switchless/engine/kernels/prefill.cu i/ds41f-4xgx10-switchless/engine/kernels/prefill.cu
-index e210ddb..1f72974 100644
+index e210ddb..a29c65d 100644
 --- c/ds41f-4xgx10-switchless/engine/kernels/prefill.cu
 +++ i/ds41f-4xgx10-switchless/engine/kernels/prefill.cu
-@@ -6,12 +6,13 @@
+@@ -1,3 +1,4 @@
++#include <cuda_fp16.h>
+ // Prefill GEMMs (M5): chunks of M = 128..8192 rows at per-rank TP=4 shapes, on tensor cores, reading
+ // the decode weight layouts unchanged (L1 tile_fp8, L2 = bf16 rows through tile_fp8, L3 tile_fp4):
+ //  - gemm_fp8_p: FP8 x FP8 block-scaled GEMM (mma.sync kind::mxf8f6f4.block_scale m16n8k32), a
+@@ -6,12 +7,13 @@
  //  - gemm16_p: bf16 activations x bf16 weights (gate, fp32 logits) or x FP8 weights widened exactly
  //    to bf16 in registers (wo_a, block-diagonal), m16n8k16 bf16 MMA, fp32 accumulation;
  //  - moe_prefill: the routed experts as a grouped GEMM. Rows are bucketed by expert (count, scan,
@@ -10142,7 +10334,7 @@ index e210ddb..1f72974 100644
  
  #include "comm/ring_dev.cuh"
  #include "common/check.h"
-@@ -47,6 +48,9 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool p
+@@ -47,6 +49,9 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool p
  __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pred) {
    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 8 : 0) : "memory");
  }
@@ -10152,7 +10344,7 @@ index e210ddb..1f72974 100644
  __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
  template <int N>
  __device__ __forceinline__ void cp_async_wait() {
-@@ -88,6 +92,15 @@ __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pr
+@@ -88,6 +93,15 @@ __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pr
      cp_async8(dst, src, pred);
  }
  template <bool H>
@@ -10168,7 +10360,7 @@ index e210ddb..1f72974 100644
  __device__ __forceinline__ uint4 ldg128(const void* p, uint64_t pol) {
    if constexpr (!H) return ldg_stream128(p);
    uint4 r;
-@@ -194,9 +207,35 @@ void set_smem(K kernel, size_t bytes) {
+@@ -194,9 +208,35 @@ void set_smem(K kernel, size_t bytes) {
  // FP8 x FP8 GEMM. CTA tile BM x BN, K in stages of 64 (one L1 block). Shared memory per stage: A
  // [BM][64] and B [BN][64], 16-byte chunk c of row r stored at chunk c ^ ((r >> 1) & 3), which keeps
  // both the cp.async writes and the ldmatrix reads free of bank conflicts.
@@ -10205,7 +10397,7 @@ index e210ddb..1f72974 100644
    const uint8_t *xq, *xs;  // e4m3 [M][K], ue8m0 [M][K/32]
    int M, K;
    int nseg;
-@@ -204,6 +243,10 @@ struct GemmArgs {
+@@ -204,6 +244,10 @@ struct GemmArgs {
    int tile0[kMaxSegs + 1];  // first n-tile of each segment
    uint8_t *hq, *hs;         // SwiGLU out: e4m3 [M][n_inter], ue8m0 [M][n_inter / 32]
    int n_inter;
@@ -10216,7 +10408,7 @@ index e210ddb..1f72974 100644
  };
  
  template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
-@@ -217,10 +260,16 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -217,10 +261,16 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
    const int wm = warp % NWM, wn = warp / NWM;
    const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
@@ -10236,7 +10428,7 @@ index e210ddb..1f72974 100644
      while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
    const int n_base = EPI == kEpiSwiglu ? nt * (BN / 2) : (nt - a.tile0[si]) * BN;
    // weight row of tile row r (SwiGLU: rows [0, BN/2) of w1, then the same rows of w3)
-@@ -249,7 +298,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -249,7 +299,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
    for (int j = 0; j < BCH; ++j) {
      const int i = tid + j * NTH, r = i >> 2, c = i & 3;
      const Fp8Seg* sg;
@@ -10246,7 +10438,7 @@ index e210ddb..1f72974 100644
      bsrc[j] = sg->W + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
      bdst[j] = SA + r * 64 + 16 * (c ^ ((r >> 1) & 3));
    }
-@@ -260,19 +310,22 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -260,19 +311,22 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
      const int row = min(m0 + wm * WM + mi * 16 + g + 8 * (lane & 1), M - 1);
      sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * KB);
    }
@@ -10275,7 +10467,7 @@ index e210ddb..1f72974 100644
    };
    const uint32_t s_base = smem_addr(smem);
    auto load_stage = [&](int kt, int buf) {
-@@ -298,11 +351,11 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -298,11 +352,11 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
    }
    load_sf(0);
    for (int kt = 0; kt < KT; ++kt) {
@@ -10289,7 +10481,7 @@ index e210ddb..1f72974 100644
      if (kt + 1 < KT) load_sf(kt + 1);
      cp_async_wait<STAGES - 2>();
      __syncthreads();
-@@ -331,10 +384,45 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -331,10 +385,45 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
  #pragma unroll
          for (int ni = 0; ni < NI; ++ni)
            mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[kb][mi],
@@ -10336,7 +10528,7 @@ index e210ddb..1f72974 100644
    __syncthreads();
  
    // bf16 C tile through shared memory: coalesced stores, and the SwiGLU pairs gate with up
-@@ -351,11 +439,31 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -351,11 +440,31 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
    __syncthreads();
    if constexpr (EPI == kEpiBf16) {
      const Fp8Seg& sg = a.seg[si];
@@ -10373,7 +10565,7 @@ index e210ddb..1f72974 100644
      }
    } else {
      constexpr int NB = BN / 64;  // 32-wide blocks of h per row; 8 blocks per warp and pass
-@@ -377,13 +485,406 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
+@@ -377,13 +486,406 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs
    }
  }
  
@@ -10781,7 +10973,7 @@ index e210ddb..1f72974 100644
  }
  
  // =============================================================================================
-@@ -405,6 +906,7 @@ struct G16Args {
+@@ -405,6 +907,7 @@ struct G16Args {
    const uint8_t* W1 = nullptr;
    float* yf1 = nullptr;
    bool rnd = false;
@@ -10789,7 +10981,7 @@ index e210ddb..1f72974 100644
  };
  
  template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
-@@ -420,7 +922,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
+@@ -420,7 +923,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
    const int wm = warp % NWM, wn = warp / NWM;
    const int M = a.M, K = a.K, KT = K / 64;
@@ -10798,7 +10990,7 @@ index e210ddb..1f72974 100644
    const int xoff = (n0 / a.group_rows) * K;
  
    const uint8_t* asrc[ACH];
-@@ -451,12 +953,14 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
+@@ -451,12 +954,14 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
        bdst[j] = SA + r * 128 + 16 * (c ^ ((r & 1) << 2));
      }
    }
@@ -10817,7 +11009,7 @@ index e210ddb..1f72974 100644
    const uint32_t s_base = smem_addr(smem);
    const size_t bstep = WIDEN ? 512 : a.ldw ? 128 : 1024;  // B bytes per stage along a row's source
    auto load_stage = [&](int kt, int buf) {
-@@ -488,13 +992,13 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
+@@ -488,13 +993,13 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
        if (nk < KT) load_stage(nk, nk % STAGES);
        cp_async_commit();
      }
@@ -10834,7 +11026,7 @@ index e210ddb..1f72974 100644
      }
      const uint8_t* sa0 = smem + (kt % STAGES) * STG;
      const uint8_t* sb0 = sa0 + SA;
-@@ -523,7 +1027,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
+@@ -523,7 +1028,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a)
          uint32_t w[4];
          if constexpr (WIDEN) {
            const uint2 u = *reinterpret_cast<const uint2*>(sb0 + r * 64 + 32 * (q ^ ((r >> 1) & 1)) + 8 * t);
@@ -10843,7 +11035,7 @@ index e210ddb..1f72974 100644
          } else {
            const uint4 v = *reinterpret_cast<const uint4*>(sb0 + r * 128 + 16 * ((4 * q + t) ^ ((r & 1) << 2)));
            w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w;
-@@ -611,8 +1115,12 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
+@@ -611,8 +1116,12 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
        std::max<size_t>((size_t)STAGES * (BM * 128 + BN * (WIDEN ? 64 : 128)), (size_t)BM * (BN + 8) * 2);
    static bool attr = false;
    if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), attr = true;
@@ -10858,7 +11050,7 @@ index e210ddb..1f72974 100644
  }
  
  // Four bf16 partials summed in fp32 in order, rounded once (comm's sum8_bf16 and reduce16).
-@@ -637,15 +1145,15 @@ __global__ void k_sum4_bf16(const uint4* __restrict__ part, size_t slot16, size_
+@@ -637,15 +1146,15 @@ __global__ void k_sum4_bf16(const uint4* __restrict__ part, size_t slot16, size_
  // Routed experts.
  struct MoePArgs {
    const uint8_t *xq, *xs;  // e4m3 [M][5120], ue8m0 [M][160]
@@ -10878,13 +11070,14 @@ index e210ddb..1f72974 100644
    uint8_t *hq, *hs;           // [P][576], [P][18]: the re-quantised SwiGLU output
    __nv_bfloat16* dout;        // [P][5120]: each pick's expert output, bf16
    const __nv_bfloat16* shout; // [M][5120]: the shared expert's output, bf16
-@@ -658,6 +1166,18 @@ struct MoePArgs {
+@@ -658,6 +1167,19 @@ struct MoePArgs {
             // 8 alone: the hinted instructions with evict_normal everywhere; 0: no hints at all
    int gcb;  // k_moe_down_g: column blocks per CTA
    int upf;  // k_moe_up_p: weights prefetched into L2 this many chunks past the registers' (0: none)
 +  const volatile unsigned long long* seq;
 +  float* send[comm::kSlots];
 +  bool stage_bf16;
++  bool stage_fp16;
 +  bool stage_fp8;
 +  int picks;
 +  bool tight_up, partition, compact;
@@ -10897,7 +11090,7 @@ index e210ddb..1f72974 100644
  };
  
  constexpr int kColBlocks = kDimP / 128, kGroupRows = 64;
-@@ -680,7 +1200,7 @@ __device__ __forceinline__ int tile_pos(int i, int nt, int k) {
+@@ -680,7 +1202,7 @@ __device__ __forceinline__ int tile_pos(int i, int nt, int k) {
  __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx, int P, int E, int* __restrict__ cnt,
                                                       int* __restrict__ off, int* __restrict__ cursor,
                                                       int* __restrict__ ntiles, int4* __restrict__ tiles,
@@ -10906,7 +11099,7 @@ index e210ddb..1f72974 100644
    __shared__ int sc[1024], snt[1024], wsum[32], stot;
    const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
    sc[e] = 0;
-@@ -732,7 +1252,7 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
+@@ -732,7 +1254,7 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
        rank += cj > c || (cj == c && j < e);
      }
    }
@@ -10915,7 +11108,7 @@ index e210ddb..1f72974 100644
    snt[rank] = nt;
    __syncthreads();
    const int mine = snt[e];  // tiles of the expert ranked e
-@@ -742,9 +1262,10 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
+@@ -742,9 +1264,10 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
    __syncthreads();
    if (e < E)
      for (int j = 0; j < nt; ++j)
@@ -10927,7 +11120,7 @@ index e210ddb..1f72974 100644
  __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restrict__ wts, int n,
                                const int* __restrict__ off, int* __restrict__ cursor, int* __restrict__ perm_tok,
                                float* __restrict__ perm_w, int* __restrict__ pos_of) {
-@@ -760,58 +1281,174 @@ __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restri
+@@ -760,58 +1283,174 @@ __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restri
    int pos = 0;
    if (lane == leader) pos = atomicAdd(&cursor[e], __popc(peers));
    pos = off[e] + __shfl_sync(peers, pos, leader) + __popc(peers & ((1u << lane) - 1));
@@ -11128,7 +11321,7 @@ index e210ddb..1f72974 100644
    // CS: the tiles' code blocks (cbo: their word offset) and raw flags: sfl[warp][3 mat + j], steps 32j .. 32j + 31
    // of w1 (mat 0) or w3, read beside the token ids (in shared memory: in registers they spill)
    __shared__ uint32_t sfl[CS ? 4 : 1][8];
-@@ -819,8 +1456,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -819,8 +1458,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
    uint32_t fword = 0;
    if (CS && lane < 6) fword = __ldg((lane < 3 ? a.w.c1.code : a.w.c3.code) + cbo + kP1P + lane % 3);
    // weights evict_first unless another tile of the expert reads them again
@@ -11139,7 +11332,7 @@ index e210ddb..1f72974 100644
      stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
      srw[tid] = tid < rows ? a.perm_w[base + tid] : 0.f;
    }
-@@ -828,16 +1465,28 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -828,16 +1467,28 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
    __syncthreads();
  
    const uint32_t sA0 = smem_addr(&sA[0][0]), sS0 = smem_addr(&sS[0][0]);
@@ -11174,7 +11367,7 @@ index e210ddb..1f72974 100644
      cp_async_commit();
    };
    const uint8_t* w1p = a.w.w1 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
-@@ -874,9 +1523,9 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -874,9 +1525,9 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
        if (lane < 2) prefetch_l2(spf + (size_t)pf * 32);
      }
    };
@@ -11186,7 +11379,7 @@ index e210ddb..1f72974 100644
  #pragma unroll
      for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
    auto compute = [&](const uint4 (&w)[KU][2], const uint32_t (&s)[KU][2], int buf, int p0) {
-@@ -897,9 +1546,9 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -897,9 +1548,9 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
  #pragma unroll
        for (int blk = 0; blk < 2; ++blk) {
          const int unit = 2 * u + blk;  // 32-k block within the chunk
@@ -11198,7 +11391,7 @@ index e210ddb..1f72974 100644
            if (mi >= mt) break;  // m16 tiles without rows are skipped (uniform per CTA)
            const int r = mi * 16 + g;
            const uint2 lo = *reinterpret_cast<const uint2*>(A + r * KC + 32 * (unit ^ (r & 3)) + 8 * t);
-@@ -915,37 +1564,67 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -915,37 +1566,67 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
              const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
              const uint32_t sfb = (sw[u][mat] >> (8 * (2 * h + blk))) & 0xFFu;
  #pragma unroll
@@ -11283,7 +11476,7 @@ index e210ddb..1f72974 100644
  #pragma unroll
      for (int h = 0; h < 2; ++h)
  #pragma unroll
-@@ -962,41 +1641,50 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+@@ -962,41 +1643,61 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
          *reinterpret_cast<uint32_t*>(&sH[r][col]) = pack_bf16x2(v[0], v[1]);
        }
    __syncthreads();
@@ -11301,9 +11494,20 @@ index e210ddb..1f72974 100644
 +  }
 +}
 +
++__device__ __forceinline__ uint32_t pack_fp16x2(float a, float b) {
++  a = fminf(fmaxf(a, -65500.f), 65500.f);
++  b = fminf(fmaxf(b, -65500.f), 65500.f);
++  const __half2 h = __floats2half2_rn(a, b);
++  return *reinterpret_cast<const uint32_t*>(&h);
++}
++
 +template <bool H>
-+__device__ __forceinline__ void store_partial(float* out, size_t i, const float (&s)[8], uint64_t pol, bool bf16) {
-+  if (bf16) {
++__device__ __forceinline__ void store_partial(float* out, size_t i, const float (&s)[8], uint64_t pol, bool bf16, bool fp16 = false) {
++  if (fp16) {
++    reinterpret_cast<uint4*>(out)[i / 8] =
++        make_uint4(pack_fp16x2(s[0], s[1]), pack_fp16x2(s[2], s[3]),
++                   pack_fp16x2(s[4], s[5]), pack_fp16x2(s[6], s[7]));
++  } else if (bf16) {
 +    reinterpret_cast<uint4*>(out)[i / 8] =
 +        make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
 +                   pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
@@ -11351,13 +11555,13 @@ index e210ddb..1f72974 100644
          const uint4 v = __ldcg(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + c0));
          const uint32_t* vv = &v.x;
  #pragma unroll
-@@ -1006,37 +1694,45 @@ __device__ void combine_group(const MoePArgs& a, int cb, int grp) {
+@@ -1006,37 +1707,45 @@ __device__ void combine_group(const MoePArgs& a, int cb, int grp) {
        const uint32_t* vv = &v.x;
  #pragma unroll
        for (int j = 0; j < 4; ++j) s[2 * j] += bf16_lo(vv[j]), s[2 * j + 1] += bf16_hi(vv[j]);
 -      stg_f8<H>(a.y + (size_t)m * kDimP + c0, s, pol_s);
 +      if (a.stage_fp8 && a.seq) store_rs_fp8(reinterpret_cast<uint8_t*>(out), a.M, m, c0, s);
-+      else store_partial<H>(out, a.offset(m, c0), s, pol_s, a.stage_bf16);
++      else store_partial<H>(out, a.offset(m, c0), s, pol_s, a.stage_bf16, a.stage_fp16);
      }
      __syncwarp();
      if (ok && (sub & 7) == 0)
@@ -11408,7 +11612,7 @@ index e210ddb..1f72974 100644
    const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
    const int nq0 = ng * 8 + 2 * warp;
    const uint32_t* cp[2] = {};  // CS: this warp's two tiles' code blocks and raw flags (bit p: step p)
-@@ -1048,16 +1744,25 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1048,16 +1757,25 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
        fl[i] = __ldg(cp[i] + kP2P);
      }
    const uint32_t sA0 = smem_addr(sA);
@@ -11439,7 +11643,7 @@ index e210ddb..1f72974 100644
    const uint8_t* wp[2];
    const uint8_t* sp[2];
  #pragma unroll
-@@ -1079,9 +1784,9 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1079,9 +1797,9 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
            s[u][i] = ldg32<H>(sp[i] + (size_t)(p0 + u) * 32, pol_w);
        }
    };
@@ -11451,7 +11655,7 @@ index e210ddb..1f72974 100644
  #pragma unroll
      for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
    auto compute = [&](const uint4 (&w)[KU][2], const uint32_t (&s)[KU][2], int p0) {
-@@ -1099,9 +1804,9 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1099,9 +1817,9 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
  #pragma unroll
        for (int blk = 0; blk < 2; ++blk) {
          const int unit = 2 * (p0 + u) + blk;
@@ -11463,7 +11667,7 @@ index e210ddb..1f72974 100644
            if (mi >= mt) break;
            const int r = mi * 16 + g;
            const int off = 32 * (unit ^ ((r >> 1) & 1)) + 8 * t;  // rows r and r + 8 share the swizzle
-@@ -1118,32 +1823,58 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1118,32 +1836,58 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
              const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
              const uint32_t sfb = (sw[u][i] >> (8 * (2 * h + blk))) & 0xFFu;
  #pragma unroll
@@ -11534,7 +11738,7 @@ index e210ddb..1f72974 100644
      }
    __syncthreads();
    for (int i = tid; i < rows * 16; i += 128) {
-@@ -1151,14 +1882,62 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1151,14 +1895,62 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
      stg128<H>(a.dout + (size_t)(base + r) * kDimP + ng * 128 + 8 * c8,
                *reinterpret_cast<const uint4*>(&sO[r * LDO + 8 * c8]), pol_o);
    }
@@ -11600,7 +11804,7 @@ index e210ddb..1f72974 100644
        __threadfence();
        if (atomicAdd(&a.done[ng * ngroups + grp], 1) == target - 1) {
          __threadfence();
-@@ -1170,6 +1949,216 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
+@@ -1170,6 +1962,216 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
    }
  }
  
@@ -11817,7 +12021,7 @@ index e210ddb..1f72974 100644
  // Down, a CTA per (tile, a.gcb column blocks of 128): the tile's h rows go to shared memory once, w2
  // streams from global into registers D steps of 64 k ahead with no break between column blocks, and
  // each block's bf16 outputs leave through shared memory, 32 rows at a time, while the next block's
-@@ -1214,7 +2203,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
+@@ -1214,7 +2216,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
    int grp = 0, target = 0;
    if (FUSED && tid < rows) {
      grp = a.perm_tok[base + tid] / kGroupRows;
@@ -11826,7 +12030,7 @@ index e210ddb..1f72974 100644
    }
    // this warp's first n16 group of the CTA's first column block; group i of block b is 8 b + i past it
    const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
-@@ -1312,27 +2301,19 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
+@@ -1312,27 +2314,19 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
    }
  }
  
@@ -11859,22 +12063,22 @@ index e210ddb..1f72974 100644
        const uint4 v = ldg128<H>(a.dout + (size_t)pos[k] * kDimP + 8 * c, pol_s);
        const uint32_t* vv = &v.x;
  #pragma unroll
-@@ -1342,7 +2323,8 @@ __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
+@@ -1342,7 +2336,8 @@ __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
      const uint32_t* vv = &v.x;
  #pragma unroll
      for (int j = 0; j < 4; ++j) s[2 * j] += bf16_lo(vv[j]), s[2 * j + 1] += bf16_hi(vv[j]);
 -    stg_f8<H>(a.y + (size_t)m * kDimP + 8 * c, s, pol_s);
 +    if (a.stage_fp8 && a.seq) store_rs_fp8(reinterpret_cast<uint8_t*>(out), a.M, m, 8 * c, s);
-+    else store_partial<H>(out, a.offset(m, 8 * c), s, pol_s, a.stage_bf16);
++    else store_partial<H>(out, a.offset(m, 8 * c), s, pol_s, a.stage_bf16, a.stage_fp16);
    }
  }
  
-@@ -1415,6 +2397,83 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
+@@ -1415,6 +2410,89 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
    comm::finish_grid(ch, s0 + npieces - 1);
  }
  
 +
-+template <int NT, bool SkipSelf = false>
++template <int NT, bool SkipSelf = false, bool Fp16 = false>
 +__global__ void __launch_bounds__(NT) k_moe_combine_rs_bf16(comm::DevChannel ch, CombRsArgs a, uint32_t piece) {
 +  const uint64_t s0 = comm::next_seq(ch);
 +  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
@@ -11899,8 +12103,12 @@ index e210ddb..1f72974 100644
 +        s[6] += bf16_lo(v[k].w); s[7] += bf16_hi(v[k].w);
 +      }
 +    }
-+    return make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
-+                      pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
++    if constexpr (Fp16)
++      return make_uint4(pack_fp16x2(s[0], s[1]), pack_fp16x2(s[2], s[3]),
++                        pack_fp16x2(s[4], s[5]), pack_fp16x2(s[6], s[7]));
++    else
++      return make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
++                        pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
 +  };
 +  auto copy = [&](size_t i, uint64_t s) {
 +    const uint32_t pl = len(i) / 16;
@@ -11934,9 +12142,11 @@ index e210ddb..1f72974 100644
 +      float f[8];
 +      if constexpr (SkipSelf) {
 +        const uint4 lv = sums8(ch.rank * a.rq + (int)r, col);
-+        comm::sum8_bf16_local(ch, s, qoff + (size_t)j * 16, lv, f);
++        if constexpr (Fp16) comm::sum8_fp16_local(ch, s, qoff + (size_t)j * 16, lv, f);
++        else comm::sum8_bf16_local(ch, s, qoff + (size_t)j * 16, lv, f);
 +      } else {
-+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
++        if constexpr (Fp16) comm::sum8_fp16(ch, s, qoff + (size_t)j * 16, f);
++        else comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
 +      }
 +      *reinterpret_cast<uint4*>(a.out + (size_t)r * a.ld_out + col) =
 +          make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
@@ -11953,7 +12163,7 @@ index e210ddb..1f72974 100644
  size_t align256(size_t b) { return (b + 255) & ~(size_t)255; }
  
  // Workspace carve-up (shared by moe_prefill and its size query).
-@@ -1429,7 +2488,9 @@ struct MoePWs {
+@@ -1429,7 +2507,9 @@ struct MoePWs {
  };
  
  MoePWs carve(void* base, int M, int E) {
@@ -11964,7 +12174,7 @@ index e210ddb..1f72974 100644
    uint8_t* p = static_cast<uint8_t*>(base);
    size_t o = 0;
    auto take = [&](size_t b) {
-@@ -1441,7 +2502,7 @@ MoePWs carve(void* base, int M, int E) {
+@@ -1441,7 +2521,7 @@ MoePWs carve(void* base, int M, int E) {
    w.cnt = reinterpret_cast<int*>(take(E * 4));
    w.off = reinterpret_cast<int*>(take((E + 1) * 4));
    w.cursor = reinterpret_cast<int*>(take(E * 4));
@@ -11973,7 +12183,7 @@ index e210ddb..1f72974 100644
    w.done = reinterpret_cast<int*>(take((size_t)kColBlocks * ((M + kGroupRows - 1) / kGroupRows) * 4));
    w.tiles = reinterpret_cast<int4*>(take(maxt * 16));
    w.perm_tok = reinterpret_cast<int*>(take(P * 4));
-@@ -1473,14 +2534,38 @@ void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t
+@@ -1473,14 +2553,38 @@ void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t
                                   {k_moe_down_g<9, true, false>, k_moe_down_g<9, true, true>}}};
    a.gcb = G;
    const int ncg = (a.ncb + G - 1) / G;
@@ -12015,7 +12225,7 @@ index e210ddb..1f72974 100644
    a.xq = xq, a.xs = xs, a.M = M, a.K = K, a.nseg = nseg, a.hq = hq, a.hs = hs, a.n_inter = n_inter;
    bool all128 = true;
    for (int i = 0; i < nseg; ++i) {
-@@ -1491,34 +2576,78 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
+@@ -1491,34 +2595,78 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
    // Tiles (measured at M = 2048 / 4096, docs in README): 128x128 with 4 warps of 64x64 and 3 stages
    // (48 KB, two CTAs per SM) beats 8-warp and 128x256 / 256x128 tiles by 5-25 %.
    const int v = g_tune.fp8;
@@ -12101,7 +12311,7 @@ index e210ddb..1f72974 100644
    else if (bn == 256 && v == 5) launch_gemm_fp8<128, 256, 64, 64, 4, kEpiBf16>(a, nt, st);
    else if (bn == 256) launch_gemm_fp8<128, 256, 64, 64, 3, kEpiBf16>(a, nt, st);
    else if (v == 1) launch_gemm_fp8<128, 128, 64, 32, 3, kEpiBf16>(a, nt, st);
-@@ -1529,8 +2658,76 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
+@@ -1529,8 +2677,76 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
  
  }  // namespace
  
@@ -12180,7 +12390,7 @@ index e210ddb..1f72974 100644
  }
  
  void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st) {
-@@ -1552,8 +2749,26 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K,
+@@ -1552,8 +2768,26 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K,
    if (M < 1 || K % 64 || N % 32) die("gemm_bf16_p: M=%d N=%d K=%d", M, N, K);
    G16Args a{x, K, M, K, W, nullptr, N, N, y, nullptr, nullptr, nullptr};
    // small-M tiles (the router gate: N = 384 in 12 or 24 CTAs per M tile instead of 3)
@@ -12208,7 +12418,7 @@ index e210ddb..1f72974 100644
    if (N % 128 == 0) launch_gemm16<128, 128, 64, 32, 3, false>(a, st);
    else if (N % 64 == 0) launch_gemm16<128, 64, 64, 32, 3, false>(a, st);
    else launch_gemm16<128, 32, 32, 32, 3, false>(a, st);
-@@ -1579,11 +2794,18 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t*
+@@ -1579,11 +2813,18 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t*
    // 128x256 tiles while they make two waves or more; smaller tiles for short chunks
    const int mtiles = (M + 127) / 128;
    const bool t256 = N % 256 == 0 && group_rows % 256 == 0;
@@ -12230,7 +12440,7 @@ index e210ddb..1f72974 100644
    else if (t256 && N / 256 * mtiles >= 96) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
    else if (N / 128 * mtiles >= 96) launch_gemm16<128, 128, 64, 32, 3, true>(a, st);
    else launch_gemm16<64, 64, 32, 32, 4, true>(a, st);
-@@ -1593,7 +2815,7 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
+@@ -1593,7 +2834,7 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
                       cudaStream_t st) {
    if (M < 1 || K % 64 || N % 64) die("gemm_fp8w_f32_p: M=%d N=%d K=%d", M, N, K);
    G16Args a{x, K, M, K, W, S, N, N, y, nullptr, nullptr, nullptr};
@@ -12239,7 +12449,7 @@ index e210ddb..1f72974 100644
    launch_gemm16<128, 64, 64, 32, 3, true>(a, st);
  }
  
-@@ -1623,12 +2845,18 @@ void pf_apply(const std::string& text) {
+@@ -1623,12 +2864,18 @@ void pf_apply(const std::string& text) {
      else if (name == "sh") sh = v >= 0 ? v : 256;
      else if (name == "small") gate = sh = v >= 0 ? v : 256;
      else if (name == "down") down = v >= 0 ? v : 4096;
@@ -12260,7 +12470,7 @@ index e210ddb..1f72974 100644
  }
  }  // namespace
  
-@@ -1666,6 +2894,11 @@ void prefill_tune_poll() {
+@@ -1666,6 +2913,11 @@ void prefill_tune_poll() {
    pf_apply(text);
  }
  
@@ -12272,21 +12482,30 @@ index e210ddb..1f72974 100644
  size_t moe_prefill_workspace_bytes(int M, int E) { return carve(nullptr, M, E).bytes; }
  
  bool moe_prefill_fuses(int M) {
-@@ -1680,29 +2913,98 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq,
+@@ -1680,29 +2932,109 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq,
    const MoePWs b = carve(ws, M, E);
    CombRsArgs a{b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out};
    blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
 -  k_moe_combine_rs<<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
-+  static const bool pf_rs_bf16 = !getenv("DSGB10_PF_RS_BF16") || atoi(getenv("DSGB10_PF_RS_BF16")) != 0;
++  static const int pf_rs_mode = getenv("DSGB10_PF_RS_BF16") ? atoi(getenv("DSGB10_PF_RS_BF16")) : 1;
 +  static const bool t512 = getenv("DSGB10_PF_COMB_T512") && atoi(getenv("DSGB10_PF_COMB_T512")) != 0;
 +  static const bool rs_skip_self = getenv("DSGB10_RS_SKIP_SELF") && atoi(getenv("DSGB10_RS_SKIP_SELF")) != 0;
-+  if (pf_rs_bf16 && (ld_out % 8 == 0)) {
-+    if (rs_skip_self) {
-+      if (t512) k_moe_combine_rs_bf16<512, true><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
-+      else k_moe_combine_rs_bf16<256, true><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++  if (pf_rs_mode > 0 && (ld_out % 8 == 0)) {
++    const bool pf_fp16 = pf_rs_mode == 2;
++    if (pf_fp16) {
++      if (rs_skip_self) {
++        if (t512) k_moe_combine_rs_bf16<512, true, true><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++        else k_moe_combine_rs_bf16<256, true, true><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++      } else {
++        if (t512) k_moe_combine_rs_bf16<512, false, true><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++        else k_moe_combine_rs_bf16<256, false, true><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++      }
++    } else if (rs_skip_self) {
++      if (t512) k_moe_combine_rs_bf16<512, true, false><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++      else k_moe_combine_rs_bf16<256, true, false><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
 +    } else {
-+      if (t512) k_moe_combine_rs_bf16<512, false><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
-+      else k_moe_combine_rs_bf16<256, false><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++      if (t512) k_moe_combine_rs_bf16<512, false, false><<<blocks, 512, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
++      else k_moe_combine_rs_bf16<256, false, false><<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
 +    }
 +  }
 +  else
@@ -12359,10 +12578,12 @@ index e210ddb..1f72974 100644
 +  a.partition = fused_bkt && M >= 32 && !requested && bm == 64 && !G &&
 +                (cfg.short_long < 0 ? partition : cfg.short_long);
 +  a.compact = cfg.compact;
-+  if (cfg.compact) a.stage_bf16 = cfg.stage_bf16;
++  a.stage_fp16 = false;
++  if (cfg.compact) { a.stage_bf16 = cfg.stage_bf16; a.stage_fp16 = cfg.stage_fp16; }
 +  if (cfg.stage) {
 +    const auto& ch = *cfg.stage;
 +    a.stage_bf16 = cfg.stage_bf16;
++    a.stage_fp16 = cfg.stage_fp16;
 +  a.stage_fp8 = cfg.stage_fp8;
 +    const size_t bytes = a.stage_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
 +    if ((!cfg.compact && (cb0 || ncb != kColBlocks)) || (size_t)M * ncb * 128 * bytes > ch.cap)
@@ -12378,7 +12599,7 @@ index e210ddb..1f72974 100644
    // The shared expert (compute-bound) can run on a side stream while the routed experts stream
    // their weights; the combine joins both.
    static thread_local cudaEvent_t ev[2] = {nullptr, nullptr};
-@@ -1715,42 +3017,145 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
+@@ -1715,42 +3047,145 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
    }
    if (cfg.phases & 2) {
      const cudaStream_t s2 = fork ? cfg.side : st;
@@ -14234,7 +14455,7 @@ index 6fca33e..43bdb91 100644
    uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
    uint64_t launch_batch(const Batch& b);
 diff --git c/ds41f-4xgx10-switchless/engine/model/model.cu i/ds41f-4xgx10-switchless/engine/model/model.cu
-index 5682441..5172501 100644
+index 5682441..d39b793 100644
 --- c/ds41f-4xgx10-switchless/engine/model/model.cu
 +++ i/ds41f-4xgx10-switchless/engine/model/model.cu
 @@ -15,11 +15,49 @@
@@ -14937,7 +15158,7 @@ index 5682441..5172501 100644
    } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
      dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
      dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
-@@ -953,19 +1279,39 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
+@@ -953,19 +1279,50 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
    }
    if (!wide && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi) k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // WOA
    if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
@@ -14955,8 +15176,18 @@ index 5682441..5172501 100644
 +  const bool ae_bf16_f = ar_ae_bf16_max() > 0 && R <= ar_ae_bf16_max() && wide_ar() && !ag_fp8(R, false);
 +  const bool stage = !rs_fp8_f && !ae_bf16_f && fuse_rs && wide && !(wx & 8) && wide_ar2() && R >= ar_bulk_min(0) &&
 +                     (size_t)R * kDim * sizeof(float) <= ch.cap;
-+  static const bool local_bf16 = getenv("DSGB10_FUSE_RS_BF16") && atoi(getenv("DSGB10_FUSE_RS_BF16")) == 1;
-+  const bool stage_bf16 = stage && local_bf16 && !g_xbody;
++  static const int rs_2b_mode = getenv("DSGB10_FUSE_RS_BF16") ? atoi(getenv("DSGB10_FUSE_RS_BF16")) : 0;
++  const bool engram_next_pre = L + 1 < opt.n_layers && engram_layer(L + 1) && store;
++  const bool fp8_pre = wide_ar() && R >= ar_bulk_min(0) && ag_fp8(R, false);
++  const bool do_cert_wide_pre = cert.on && cert.wide && cert.h8 && cert.h8s && head_coded;
++  const bool can_fp16_hcn = rs_2b_mode == 2 && stage && !g_xbody && !dumps && !engram_next_pre && wide && can_fuse_next &&
++                            (R % 4 == 0) && fuse_hc() == 2 && wide_ar2() && fuse_hc_norm() && !fp8_pre &&
++                            (size_t)R * kDim * 2 <= ch.cap &&
++                            ((L + 1 < opt.n_layers && !(wx & 1)) ||
++                             (L + 1 == opt.n_layers && !cert_cap && !do_cert_wide_pre && wide_head8_mode() == 2 &&
++                              R >= wide_head8_min_rows() && cert.h8 && cert.h8s));
++  const bool stage_bf16 = (stage && rs_2b_mode == 1 && !g_xbody) || can_fp16_hcn;
++  const bool stage_fp16 = can_fp16_hcn;
 +  static const bool stripe_ar = getenv("DSGB10_FFN_STRIPE_AR") && atoi(getenv("DSGB10_FFN_STRIPE_AR")) == 1;
 +  const bool bulk = wide_ar() && R >= ar_bulk_min(0);
 +  const bool stripe = stripe_ar && bulk && R >= 96 && !g_xbody && !(wx & 8);
@@ -14964,7 +15195,8 @@ index 5682441..5172501 100644
 +  const auto& oea = wide_route();
 +  const int cap = oea.cap(L);
 +  static const bool topp_edge = getenv("DSGB10_MOE_TOPP_EDGE") && atoi(getenv("DSGB10_MOE_TOPP_EDGE")) != 0;
-+  const bool layer_allow_topp = topp_edge || (L >= 2 && L < opt.n_layers - 2);
++  static const bool topp_enc_only = getenv("DSGB10_MOE_TOPP_ENC_ONLY") && atoi(getenv("DSGB10_MOE_TOPP_ENC_ONLY")) != 0;
++  const bool layer_allow_topp = (topp_edge || (L >= 2 && L < opt.n_layers - 2)) && (!topp_enc_only || L < 20);
 +  auto route_wide = [&] {
 +    auto opt = cap_opt;
 +    opt.allow_topp = layer_allow_topp;
@@ -14976,8 +15208,9 @@ index 5682441..5172501 100644
 +      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.k0, oea.kp, st, osess,
                             &in_d->rows);
      else
-       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
 -    dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
++      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, layer_allow_topp);
 +  };
 +  if ((wx & 72) == 72) {  // exact wide: reuse the MoE workspace for each slice
 +    route_wide();
@@ -14987,7 +15220,7 @@ index 5682441..5172501 100644
    } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
      const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
      for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
-@@ -977,48 +1323,140 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
+@@ -977,48 +1334,142 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                        rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0);
      }
    } else if (wide) {
@@ -15026,7 +15259,7 @@ index 5682441..5172501 100644
 +    if (oea.u && !g_xbody && !long_tf &&
 +        (!g_ctail || R > ops::spec_body_rows(kMaxCopyRows) || (cap_grid_tight && solo_capped))) {
 +      int eff_cap = cap;
-+      if (cap_grid_tight && !oea.soft && tier_u_env[0] > 0 && (adapt_edge_env || layer_allow_topp)) {
++      if (cap < kExperts && cap_grid_tight && !oea.soft && tier_u_env[0] > 0 && (adapt_edge_env || layer_allow_topp)) {
 +        auto sc_fn = [&](int ti) {
 +          int sc = tier_u_env[ti];
 +          if (tier_scale_env && ti < 3 && cap > 0 && cap < 99) sc = std::max(6, (sc * cap + 32) / 64);
@@ -15058,6 +15291,7 @@ index 5682441..5172501 100644
 +      const bool ffn_fp8_stage = can_ffn_hcn && ar_rs_fp8_stage_min() > 0 && R >= ar_rs_fp8_stage_min();
 +      mc.stage = stage ? &ch : nullptr;
 +      mc.stage_bf16 = stage_bf16;
++      mc.stage_fp16 = stage_fp16;
 +      mc.stage_fp8 = ffn_fp8_stage;
        mc.phases = 8 | 16;
 +      if (stripe) {
@@ -15106,8 +15340,9 @@ index 5682441..5172501 100644
 +  if (fuse == 2 && wide_ar2() && !stripe && (fp8 || (wide && ffn_hcn_r && fuse_hc_norm())) && (size_t)R * kDim * (stage_bf16 ? 2 : 4) <= ch.cap) {
 +    const bool do_next_attn = can_fuse_next && wide && !(wx & 1) && ffn_hcn_r && fuse_hc_norm() &&
 +                              (L + 1 < opt.n_layers);
++    const bool do_cert_wide = cert.on && cert.wide && cert.h8 && cert.h8s && head_coded;
 +    const bool do_head8 = can_fuse_next && wide && ffn_hcn_r && fuse_hc_norm() &&
-+                          (L + 1 == opt.n_layers) && !cert_cap && wide_head8_mode() == 2 &&
++                          (L + 1 == opt.n_layers) && !cert_cap && !do_cert_wide && wide_head8_mode() == 2 &&
 +                          R >= wide_head8_min_rows() && cert.h8 && cert.h8s && !g_xbody;
 +    if (do_next_attn) {
 +      const int nl = L + 1;
@@ -15115,12 +15350,12 @@ index 5682441..5172501 100644
 +      bf16* y_out = (ncomp_next || idx_src(nl)) ? y : nullptr;
 +      const bool ffn_fp8_st = stage && stage_bf16 && fp8 && ar_rs_fp8_stage_min() > 0 && R >= ar_rs_fp8_stage_min();
 +      const comm::HcNormEpilogue hcn{lw[nl].attn_norm, kNormEps, y_out, yq, ys};
-+      comm::allreduce_bulk_rows_hc_norm(ch, stage ? nullptr : ymoe, stage_bf16, hc, hcn, R, fp8, st, ffn_fp8_st);
++      comm::allreduce_bulk_rows_hc_norm(ch, stage ? nullptr : ymoe, stage_bf16, hc, hcn, R, fp8, st, ffn_fp8_st, stage_fp16);
 +      next_norm_ready = true;
 +    } else if (do_head8) {
 +      const bool ffn_fp8_st = stage && stage_bf16 && fp8 && ar_rs_fp8_stage_min() > 0 && R >= ar_rs_fp8_stage_min();
 +      const comm::HcNormEpilogue hcn{norm_w, kNormEps, (dense_fp4_mask() & 17) ? hfin : nullptr, yq, ys};
-+      comm::allreduce_bulk_rows_hc_norm(ch, stage ? nullptr : ymoe, stage_bf16, hc, hcn, R, fp8, st, ffn_fp8_st);
++      comm::allreduce_bulk_rows_hc_norm(ch, stage ? nullptr : ymoe, stage_bf16, hc, hcn, R, fp8, st, ffn_fp8_st, stage_fp16);
 +      next_norm_ready = true;
 +    } else {
 +      comm::allreduce_bulk_rows_hc(ch, stage ? nullptr : ymoe, stage_bf16, hc, R, fp8, st);
@@ -15152,7 +15387,7 @@ index 5682441..5172501 100644
    } else {
      ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
    }
-@@ -1032,6 +1470,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
+@@ -1032,6 +1483,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
      dump(sink, L, "out", pos0, R, x, kHcDim * 2);
      dump(sink, L, "pre_mix", pos0, R, next_pm, kHc * 4);
    }
@@ -15160,7 +15395,7 @@ index 5682441..5172501 100644
  }
  
  // ---- the step -----------------------------------------------------------------------------------
-@@ -1106,8 +1545,8 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
+@@ -1106,8 +1558,8 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
      int run = 1;  // the session's rows so far: at most kMaxSessRows (config.h: attn's race past it)
      while (run <= r && b.sess[r - run] == b.sess[r]) ++run;
      static const bool tf_sessrows = getenv("DSGB10_TF_SESSROWS") != nullptr;  // exact: batch-tf tests of long runs
@@ -15171,7 +15406,7 @@ index 5682441..5172501 100644
      for (int q = 0; q < r; ++q) ok &= b.sess[q] == b.sess[r] || b.slot[q] != b.slot[r];  // a slot each
      if (!ok) die("model: batch row %d: position %d, slot %d, session %d", r, b.pos[r], b.slot[r], b.sess[r]);
      device_tokens |= b.tokens[r] < 0;
-@@ -1142,7 +1581,12 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
+@@ -1142,7 +1594,12 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
        engram_rows(R, b.tokens, b.pos, in.slot, seq);
      }
    }
@@ -15185,7 +15420,7 @@ index 5682441..5172501 100644
  }
  
  uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
-@@ -1227,6 +1671,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
+@@ -1227,6 +1684,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
    forward(R, ctx, 0, nullptr, 0);
    g_xbody = false;
    CUDA_CHECK(cudaStreamEndCapture(st, &g));
@@ -15193,7 +15428,7 @@ index 5682441..5172501 100644
    cudaGraphExec_t e;
    CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
    CUDA_CHECK(cudaGraphDestroy(g));
-@@ -1238,14 +1683,14 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0)
+@@ -1238,14 +1696,14 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0)
    ops::step_in(in_h, in_ctr, fb, in_d, st);
    forward_rows(R, ctx, flags, sink, pos0);
    // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
@@ -15210,7 +15445,7 @@ index 5682441..5172501 100644
  static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert");
  
  // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
-@@ -1368,21 +1813,120 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const
+@@ -1368,21 +1826,120 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const
  }
  }  // namespace
  
@@ -15345,7 +15580,7 @@ index 5682441..5172501 100644
    }
  }
  
-@@ -1410,10 +1954,12 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
+@@ -1410,10 +1967,12 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
    cert.B = dalloc<float>(kVocabPart);
    CUDA_CHECK(cudaMemcpy(cert.B, B.data(), (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
    cert.h8 = q, cert.h8s = s;
@@ -15362,7 +15597,7 @@ index 5682441..5172501 100644
    cert.mask = dalloc<uint8_t>(kCertCtas);
    cert.stats = dalloc<uint32_t>(8);
    CUDA_CHECK(cudaMemset(cert.stats, 0, 32));
-@@ -1431,42 +1977,76 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
+@@ -1431,42 +1990,76 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
  void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
    const bool lead = rank == 0 && sink;
    const bool inj = flags & kFlagInject, sub_in = flags & kFlagInjectSub, dumps = (flags & kFlagDump) && lead;
@@ -15465,7 +15700,7 @@ index 5682441..5172501 100644
    } else
    for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {  // wide64: the head GEMVs in groups of kDecodeRows rows (exact: of 8)
      const int m = std::min(hg, R - r0);
-@@ -1475,18 +2055,21 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
+@@ -1475,18 +2068,21 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
      if (head_coded) dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
      else dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
    }
@@ -15499,7 +15734,7 @@ index 5682441..5172501 100644
    }
  }
  
-@@ -1515,7 +2098,37 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
+@@ -1515,7 +2111,37 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
    d_->engram_late_rows(R, tokens, pos, slot);
  }
  const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
@@ -15775,7 +16010,7 @@ index 5c3c4a0..9f17121 100644
  // attn::hc_finish's arithmetic, bit for bit what allreduce_hc_mix makes of the same partials. One block;
  // no PDL (a side-stream kernel).
 diff --git c/ds41f-4xgx10-switchless/engine/model/prefill.cu i/ds41f-4xgx10-switchless/engine/model/prefill.cu
-index 77c5610..7dce554 100644
+index 77c5610..504d818 100644
 --- c/ds41f-4xgx10-switchless/engine/model/prefill.cu
 +++ i/ds41f-4xgx10-switchless/engine/model/prefill.cu
 @@ -35,6 +35,8 @@
@@ -15837,7 +16072,7 @@ index 77c5610..7dce554 100644
    for (int e = 0; e < 2; ++e) {
      engram::CellMap cm;
      cm.build(store->split(), e, p.ids[set].data(), M);
-@@ -371,29 +382,60 @@ void Model::Impl::index_p(int L, int a, int M) {
+@@ -371,29 +382,62 @@ void Model::Impl::index_p(int L, int a, int M) {
    const LayerW& w = lw[L];
    const int Q = p.rq, r0 = p.r0, n = p.n;
    const int ratio = ratio_of(L), slot = idx_slot(L);
@@ -15887,7 +16122,9 @@ index 77c5610..7dce554 100644
 +      }
 +    };
 +    static const bool co_batch = !getenv("DSGB10_CO_BATCH") || atoi(getenv("DSGB10_CO_BATCH")) != 0;
-+    if (p.co && co_batch) {
++    bool co_short = p.co != nullptr;
++    if (p.co) for (const auto& entry : *p.co) if (entry.span.pos + entry.span.rows > attn::kRing) { co_short = false; break; }
++    if (p.co && co_batch && co_short) {
 +      attn::IndexKeys ik = kvs0[source].keys();
 +      ik.slot = p.co_slot + r0;
 +      ik.k_stride = kvs0[source].ik_stride();
@@ -15915,7 +16152,7 @@ index 77c5610..7dce554 100644
  }
  
  // ---- the window ------------------------------------------------------------------------------------
-@@ -433,6 +475,8 @@ static void rs_join(Prefill& p, cudaStream_t st) {
+@@ -433,6 +477,8 @@ static void rs_join(Prefill& p, cudaStream_t st) {
  // ---- attention ---------------------------------------------------------------------------------------
  
  // On entry y / yq / ys hold this rank's rows' normed input and a_pre / a_post / a_comb their mixes.
@@ -15924,7 +16161,7 @@ index 77c5610..7dce554 100644
  void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo) {
    NVTX_RANGE("attn L%02d", L);
    Prefill& p = *pf;
-@@ -441,50 +485,167 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
+@@ -441,50 +487,205 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
    const int Q = p.rq, r0 = p.r0, n = p.n;
    // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
    const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
@@ -16007,8 +16244,10 @@ index 77c5610..7dce554 100644
 +  };
 +  static const bool co_batch = !getenv("DSGB10_CO_BATCH") || atoi(getenv("DSGB10_CO_BATCH")) != 0;
 +  static const bool pf_kv_ovl = !getenv("DSGB10_PF_KV_OVL") || atoi(getenv("DSGB10_PF_KV_OVL")) != 0;
++  bool co_short = p.co != nullptr;
++  if (p.co) for (const auto& entry : *p.co) if (entry.span.pos + entry.span.rows > attn::kRing) { co_short = false; break; }
 +  bool kv_on_cs = false;
-+  if (p.co && co_batch) {
++  if (p.co && co_batch && co_short) {
 +    cudaStream_t kst = st;
 +    if (pf_kv_ovl) {
 +      cs_after(p, st, 0);
@@ -16029,12 +16268,28 @@ index 77c5610..7dce554 100644
 +      attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, ca, rope_yarn, cc, ck, nullptr, 0, kst);
 +    }
 +  } else if (p.co) {
-+    // All positions < 128, so the 256-row rings are linear and cannot wrap.
-+    // Use the many-row compressor separately per sequence, never the step carry kernel.
++    int lin_off = 0;
++    constexpr size_t kv = kHead, sc = kHead / 32;
 +    for (const auto& entry : *p.co) {
 +      const auto& b = entry.span;
 +      const int u = unit_of[b.slot];
-+      write(b.offset, b.rows, window(u), u);
++      if (b.pos == 0 && b.rows <= attn::kRing) {
++        write(b.offset, b.rows, window(u), u);
++      } else {
++        const int win_pad = std::min(b.pos, 127);
++        const int wbase = b.pos - win_pad;
++        for (int q = wbase; q < b.pos;) {
++          const int rslot = q & (attn::kRing - 1), cnt = std::min(b.pos - q, attn::kRing - rslot);
++          CUDA_CHECK(cudaMemcpyAsync(p.lin_kv + (size_t)(lin_off + q - wbase) * kv,
++                                     ring_kv0[L] + u * kRingKvBytes + rslot * kv, cnt * kv, cudaMemcpyDeviceToDevice, st));
++          CUDA_CHECK(cudaMemcpyAsync(p.lin_sc + (size_t)(lin_off + q - wbase) * sc,
++                                     ring_sc0[L] + u * kRingScBytes + rslot * sc, cnt * sc, cudaMemcpyDeviceToDevice, st));
++          q += cnt;
++        }
++        const attn::Window wlin{p.lin_kv + (size_t)lin_off * kv, p.lin_sc + (size_t)lin_off * sc, -1, wbase};
++        write(b.offset, b.rows, wlin, u);
++        lin_off += win_pad + b.rows;
++      }
 +    }
 +  } else {
 +    ring_copy(L, base, a, base, true);
@@ -16092,7 +16347,7 @@ index 77c5610..7dce554 100644
 +    int v = e && *e ? atoi(e) : 3;
 +    return v == 1 || v == 3;
 +  }();
-+  if (p.co && co_batch && co_attn_fast) {
++  if (p.co && co_batch && co_short && co_attn_fast) {
 +    attn::Window co_win{ring_kv0[L], ring_sc0[L]};
 +    co_win.slot = p.co_slot, co_win.kv_stride = kRingKvBytes, co_win.sc_stride = kRingScBytes;
 +    attn::Compressed co_ckv{nullptr, nullptr, 0};
@@ -16104,12 +16359,32 @@ index 77c5610..7dce554 100644
 +    attn::sparse_attn(U(p.q), p.pos, attn::WinBounds{}, M, tab, co_win, co_ckv, tk, kmax, w.sink, U(p.o),
 +                      2 + kmax / 64, attn::AttnScratch{nullptr, nullptr, 0}, st, false, true);
 +  } else if (p.co) {
++    int lin_off = 0;
++    constexpr size_t kv = kHead, sc = kHead / 32;
 +    for (const auto& entry : *p.co) {
 +      const auto& b = entry.span;
 +      const int u = unit_of[b.slot];
 +      const auto keys = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(u).compressed();
-+      dsk::sparse_attn_p(U(p.q) + b.offset * kQ, p.pos + b.offset, b.rows, tab, window(u),
-+                         keys, tk ? tk + b.offset * kmax : nullptr, kmax, w.sink, U(p.o) + b.offset * kQ, st);
++      if (b.pos == 0 && b.rows <= attn::kRing) {
++        dsk::sparse_attn_p(U(p.q) + b.offset * kQ, p.pos + b.offset, b.rows, tab, window(u),
++                           keys, tk ? tk + b.offset * kmax : nullptr, kmax, w.sink, U(p.o) + b.offset * kQ, st);
++      } else {
++        const int win_pad = std::min(b.pos, 127);
++        const int wbase = b.pos - win_pad;
++        const attn::Window wlin{p.lin_kv + (size_t)lin_off * kv, p.lin_sc + (size_t)lin_off * sc, -1, wbase};
++        dsk::sparse_attn_p(U(p.q) + b.offset * kQ, p.pos + b.offset, b.rows, tab, wlin,
++                           keys, tk ? tk + b.offset * kmax : nullptr, kmax, w.sink, U(p.o) + b.offset * kQ, st, wbase);
++        const int p0 = std::max(wbase, b.pos + b.rows - attn::kRing), p1 = b.pos + b.rows;
++        for (int q = p0; q < p1;) {
++          const int rslot = q & (attn::kRing - 1), cnt = std::min(p1 - q, attn::kRing - rslot);
++          CUDA_CHECK(cudaMemcpyAsync(ring_kv0[L] + u * kRingKvBytes + rslot * kv,
++                                     p.lin_kv + (size_t)(lin_off + q - wbase) * kv, cnt * kv, cudaMemcpyDeviceToDevice, st));
++          CUDA_CHECK(cudaMemcpyAsync(ring_sc0[L] + u * kRingScBytes + rslot * sc,
++                                     p.lin_sc + (size_t)(lin_off + q - wbase) * sc, cnt * sc, cudaMemcpyDeviceToDevice, st));
++          q += cnt;
++        }
++        lin_off += win_pad + b.rows;
++      }
 +    }
 +  } else {
 +    const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
@@ -16124,7 +16399,7 @@ index 77c5610..7dce554 100644
    }
    // output projections: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
    // rank's slice of it, whose inputs (every rank's wo_a outputs for these rows) an all-to-all brings on
-@@ -495,18 +656,52 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
+@@ -495,18 +696,52 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
    cs_after(p, st, 0);
    const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                                {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
@@ -16184,7 +16459,7 @@ index 77c5610..7dce554 100644
      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
    }
  }
-@@ -528,27 +723,507 @@ static const int* pf_rsb() {
+@@ -528,27 +763,508 @@ static const int* pf_rsb() {
    return b;
  }
  
@@ -16631,10 +16906,11 @@ index 77c5610..7dce554 100644
 +  static const int copf_u = getenv("DSGB10_COPF_OEA_U") ? atoi(getenv("DSGB10_COPF_OEA_U")) : 128;
 +  const auto& route = wide_route();
 +  static const int pf_single_u = getenv("DSGB10_PF_SINGLE_OEA") ? atoi(getenv("DSGB10_PF_SINGLE_OEA")) : 0;
++  static const int pf_single_minm = getenv("DSGB10_PF_SINGLE_MINM") ? atoi(getenv("DSGB10_PF_SINGLE_MINM")) : 128;
 +  static const int pf_single_maxm = getenv("DSGB10_PF_SINGLE_MAXM") ? atoi(getenv("DSGB10_PF_SINGLE_MAXM")) : 4096;
 +  const bool multi_co = p.co && p.co->size() > 1;
-+  const bool global = cap_co && copf_u >= 0 && route.u && M <= kCoRows && img_span.empty() &&
-+                      (multi_co || (pf_single_u > 0 && M <= pf_single_maxm));
++  const bool global = cap_co && copf_u >= 0 && route.u && route.cap(L) < kExperts && M <= kCoRows && img_span.empty() &&
++                      (multi_co || (pf_single_u > 0 && M >= pf_single_minm && M <= pf_single_maxm));
 +  const bool pf_edge = (L < 2 || L >= opt.n_layers - 2);
 +  const int single_u = M <= 2048 ? pf_single_u : pf_single_u * 2;
 +  const int eff_u = (!multi_co && pf_single_u > 0 && !pf_edge) ? std::min<int>(route.cap(L), single_u)
@@ -16704,7 +16980,7 @@ index 77c5610..7dce554 100644
  #ifdef DSGB10_NVTX
    if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
  #endif
-@@ -557,18 +1232,36 @@ void Model::Impl::ffn_p(int L, int M) {
+@@ -557,18 +1273,36 @@ void Model::Impl::ffn_p(int L, int M) {
    // stream under the next group's down; for chunks whose combine runs inside the down kernel
    // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
    dsk::MoePCfg mc;
@@ -16747,7 +17023,7 @@ index 77c5610..7dce554 100644
    }
    rs_join(p, st);
    if (n == 0) return;
-@@ -666,6 +1359,16 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
+@@ -666,6 +1400,16 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
    }
  }
  
@@ -16764,7 +17040,7 @@ index 77c5610..7dce554 100644
  // ---- a chunk ---------------------------------------------------------------------------------------
  
  uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
-@@ -675,8 +1378,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -675,8 +1419,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
    dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
    prefill_alloc();
    Prefill& p = *pf;
@@ -16775,7 +17051,7 @@ index 77c5610..7dce554 100644
    if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
    if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
    drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
-@@ -684,7 +1387,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -684,7 +1428,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
    // this chunk's Engram lookups, unless prefill_lookup() started them
    int set = -1;
    for (int k = 0; k < 2; ++k)
@@ -16784,7 +17060,7 @@ index 77c5610..7dce554 100644
    if (set < 0) {  // after the drain either set is free on the device
      set = 1 - p.e_last;
      prefill_engram(a, M, set);
-@@ -699,13 +1402,25 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -699,13 +1443,25 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
    const int slot = (int)(n_steps % ops::kOutSlots);
    CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
    CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
@@ -16812,7 +17088,7 @@ index 77c5610..7dce554 100644
    if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
    if (!img_span.empty() && p.n > 0)
      img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
-@@ -726,15 +1441,15 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -726,15 +1482,15 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
      }
      if (fresh && p.n > 0)
        boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
@@ -16832,7 +17108,7 @@ index 77c5610..7dce554 100644
    if (ced) {
      ced_project(M);
      ced_keep(a, M);
-@@ -748,15 +1463,70 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -748,15 +1504,70 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
    CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
    const int Mh = ced ? kReplay : M;  // the rows of the pass the head reads
    uint64_t n = ~0ull;
@@ -16908,7 +17184,7 @@ index 77c5610..7dce554 100644
      ops::step_in(in_h, in_ctr, fb, in_d, st);
      if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
      else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-@@ -764,15 +1534,49 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
+@@ -764,15 +1575,49 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
      n_steps = n + 1;
    }
    CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -16959,7 +17235,7 @@ index 77c5610..7dce554 100644
    auto& h = d_->hist;
    if (pos0 < 0 || n < 0) die("model: set_tokens(%d, %d)", pos0, n);
    h.resize(pos0 + n);
-@@ -786,6 +1590,35 @@ size_t Model::prefill_init(comm::Ring& ring) {
+@@ -786,6 +1631,38 @@ size_t Model::prefill_init(comm::Ring& ring) {
    return free;
  }
  
@@ -16968,16 +17244,19 @@ index 77c5610..7dce554 100644
 +  d.prefill_alloc();
 +  Prefill& p = *d.pf;
 +  bool seen[kMaxSlots] = {};
-+  int rows = 0;
++  int rows = 0, lin_rows = 0;
 +  if (prompts.empty() || !d.img_span.empty()) die("invalid co-prefill");
 +  for (const auto& entry : prompts) {
 +    const auto& b = entry.span;
++    const int need_lin = (b.pos == 0 && b.rows <= attn::kRing) ? 0 : (std::min(b.pos, 127) + b.rows);
 +    if (b.slot < 0 || b.slot >= d.nslots || seen[b.slot] || b.offset != rows ||
-+        !co_fits(rows, b.rows, d.opt.prefill_rows) || b.pos < 0 || (b.pos == 0 ? b.rows > 256 : b.pos >= kReplay - b.rows) ||
++        !co_fits(rows, b.rows, d.opt.prefill_rows) || lin_rows + need_lin > d.opt.prefill_rows + 127 ||
++        b.pos < 0 || b.rows > 2048 ||
 +        b.pos + b.rows > d.slot_ctx_[b.slot] || b.pos + b.rows > (int)d.hist_of(d.unit_of[b.slot]).size())
 +      die("invalid co-prefill span");
 +    seen[b.slot] = true;
 +    rows += b.rows;
++    lin_rows += need_lin;
 +  }
 +  std::vector<SampleOut> out;
 +  out.reserve(prompts.size());
@@ -17507,7 +17786,7 @@ index 57d9302..ca30e9b 100644
  
  }  // namespace model::ops
 diff --git c/ds41f-4xgx10-switchless/engine/model/spec.cu i/ds41f-4xgx10-switchless/engine/model/spec.cu
-index 25ab450..aa6b610 100644
+index 25ab450..15fdbe7 100644
 --- c/ds41f-4xgx10-switchless/engine/model/spec.cu
 +++ i/ds41f-4xgx10-switchless/engine/model/spec.cu
 @@ -9,6 +9,7 @@
@@ -17721,29 +18000,30 @@ index 25ab450..aa6b610 100644
  }
  
  // After the draft pass over the entries: each entry k on, the drafts its rows of the next step verify,
-@@ -244,15 +321,18 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
+@@ -244,15 +321,19 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
  // and the step's SampleOut (next_s*[k]). A thread per entry; an entry off keeps its state (the host
  // ignores it). tok0 / surv0: entry 0's drafts and survival in the draft module's batch results, entry
  // k's a stride on.
 -__global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride,
 -                                      const float* surv0, int surv_stride, ops::SampleOut* outs) {
 +__global__ void __launch_bounds__(1024) k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride,
-+                                      const float* surv0, int surv_stride, ops::SampleOut* outs, float surv_pow) {
++                                      const float* surv0, int surv_stride, ops::SampleOut* outs, float surv_pow, float surv_pow_hi) {
    const int k = threadIdx.x;
    __shared__ int sn[ops::kMaxSess];
    __shared__ float ssv[ops::kMaxSess][ops::kDrafts];
 -  const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
 +  const bool on = k < ops::kMaxSess && k < in->nsess && ops::drafts_on(*in, k);
++  const float spow = (in->nsess >= 12 && surv_pow_hi > 0.f) ? surv_pow_hi : surv_pow;
    int n = 0;
    if (on) {
      const float* surv = surv0 + k * surv_stride;
 +    float sv[ops::kDrafts];
 +    for (int j = 0; j < ops::kDrafts; ++j)
-+      sv[j] = (surv_pow < 0.999f && surv[j] > 0.f && surv[j] < 1.f) ? powf(surv[j], surv_pow) : surv[j];
++      sv[j] = (spow < 0.999f && surv[j] > 0.f && surv[j] < 1.f) ? powf(surv[j], spow) : surv[j];
      const ops::SpecState& s = ss[k];
      const int P = s.pos0 + s.count;
      const int maxk = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
-@@ -260,76 +340,161 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
+@@ -260,76 +341,161 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
      if (in->gate == ops::kGateRatio) {
        float e = 1.f, best = 1.f / in->step_ms[0];
        for (int j = 1; j <= maxk; ++j) {
@@ -17962,7 +18242,7 @@ index 25ab450..aa6b610 100644
    }
    __syncthreads();
    if (!on) return;
-@@ -348,6 +513,63 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
+@@ -348,6 +514,63 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
    __threadfence_system();
  }
  
@@ -18026,7 +18306,7 @@ index 25ab450..aa6b610 100644
  // ---- copy drafts (spec.h) ------------------------------------------------------------------------------
  // The next chunk of final rows the loop accepts into the draft module's windows: the entries on in order, each its
  // final rows before its last dspark::kMaxAcc (those are its own accept's), kMaxAcc at a time, into lp (spec.h clp).
-@@ -453,6 +675,11 @@ __global__ void k_probe_out(const ops::StepIn* in, const dspark::ProbeOut* p, op
+@@ -453,6 +676,11 @@ __global__ void k_probe_out(const ops::StepIn* in, const dspark::ProbeOut* p, op
    __threadfence_system();
  }
  
@@ -18038,7 +18318,7 @@ index 25ab450..aa6b610 100644
  // The positions of a pass over [a, a + M) that enter the draft module's windows, in ranges in this order:
  // - the 128 before each snapshot inside the pass (from its first row);
  // - its last 256: every slot of the windows, what the main model's ring holds after the chunk. A
-@@ -575,7 +802,7 @@ class RingComm final : public dspark::Comm {
+@@ -575,7 +803,7 @@ class RingComm final : public dspark::Comm {
    explicit RingComm(const comm::DevChannel& ch) : ch_(ch) {
      send_ = dalloc<uint32_t>(kBlock / 4);
      recv_ = dalloc<uint32_t>(kRanks * kBlock / 4);
@@ -18047,7 +18327,7 @@ index 25ab450..aa6b610 100644
    }
    ~RingComm() override {
      cudaFree(send_);
-@@ -598,18 +825,53 @@ class RingComm final : public dspark::Comm {
+@@ -598,18 +826,53 @@ class RingComm final : public dspark::Comm {
      a.total = (off + 15) / 16 * 16;
      a.n = n;
      if (a.total > kBlock) die("spec: all_gather of %u bytes", a.total);
@@ -18104,7 +18384,7 @@ index 25ab450..aa6b610 100644
      }
    }
    // argmax_rows takes rows in pairs: the second is the candidate after src, whose result lands in dst[1]
-@@ -647,7 +909,10 @@ class RingComm final : public dspark::Comm {
+@@ -647,7 +910,10 @@ class RingComm final : public dspark::Comm {
    cudaStream_t pf_s_ = nullptr;
    cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
    bool pf_used_ = false;
@@ -18116,7 +18396,7 @@ index 25ab450..aa6b610 100644
    comm::DevChannel ch_;
    uint32_t *send_, *recv_;
    float* f32_;
-@@ -663,6 +928,7 @@ Spec::~Spec() {
+@@ -663,6 +929,7 @@ Spec::~Spec() {
    cudaFree(ss);
    cudaFree(row0);
    cudaFree(stab);
@@ -18124,7 +18404,7 @@ index 25ab450..aa6b610 100644
    cudaFree(bent);
    cudaFree(pstab);
    cudaFree(mism);
-@@ -712,8 +978,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -712,8 +979,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
      uint8_t* s = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 1024);
      dspark::head_fp8(dw.head, q, s, st);
      dw.head8 = q, dw.head8_s = s;
@@ -18135,7 +18415,7 @@ index 25ab450..aa6b610 100644
        uint8_t* q4 = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 2);
        uint8_t* s4 = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 32);
        const long moved = dspark::head_fp4(q, s, q4, s4, st);
-@@ -721,12 +988,12 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -721,12 +989,12 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
          std::printf("draft head as MXFP4: %ld of %d groups under a scale above sim_fp4's (its e4m3 rounding)\n",
                      moved, dspark::kVocabRank * kDim / 32);
        dw.head4 = q4, dw.head4_s = s4;
@@ -18152,7 +18432,7 @@ index 25ab450..aa6b610 100644
        } else {
          if (cert.on) die("model: DSGB10_CERT needs the FP8 head copy kept (DSGB10_HEAD4_C1=1 with --draft-head4)");
          dw.head8 = dw.head8_s = nullptr;
-@@ -826,6 +1093,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -826,6 +1094,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
      for (size_t i = 0; i < n * 4; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(w.data())[i]) * 16777619u;
      const int dbg = getenv("DSGB10_CF_DBG") ? atoi(getenv("DSGB10_CF_DBG")) : 0;
      sp.draft->enable_cf(w.data(), dbg);
@@ -18160,7 +18440,7 @@ index 25ab450..aa6b610 100644
      std::fprintf(stderr, "spec: rank %d: confidence MLP %s (hash %08x, dbg %d) for one-session drafts\n", rank, path.c_str(), h, dbg);
    }
    // couple: DSGB10_GCOUPLE=Td[,Td2,..] (the drafter temperature factor per depth, the last one repeats; unset or 0: off):
-@@ -852,12 +1120,12 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -852,12 +1121,12 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
        std::fprintf(stderr, "spec: coupled drafts for sessions on the Gumbel path (DSGB10_GCOUPLE): Td %.3g %.3g %.3g %.3g %.3g %.3g %.3g\n",
                     td[0], td[1], td[2], td[3], td[4], td[5], td[6]);
    }
@@ -18175,7 +18455,7 @@ index 25ab450..aa6b610 100644
    sp.row0 = dalloc<int>(ops::kMaxSess);
    sp.stab = dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc);
    // B3 phase 2a: the draft passes over the entries (spec_batch_passes' list and tables, the draft module's
-@@ -867,13 +1135,21 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -867,13 +1136,21 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
    sp.bent = dalloc<int>(ops::kMaxSess);
    sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kDrafts);
    sp.mism = dalloc<unsigned>(1);
@@ -18200,7 +18480,7 @@ index 25ab450..aa6b610 100644
      CUDA_CHECK(cudaMemsetAsync(sp.csave, 0, (size_t)3 * 2 * kMaxRows * kHead * sizeof(float), st));
      if (rank == 0)
        std::printf("spec: copy drafts on (DSGB10_COPY): batch spec steps take copy windows, up to %d rows a step\n",
-@@ -881,7 +1157,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+@@ -881,7 +1158,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
    }
    // the prefill's seed rows, sized for a 4096-row chunk with snapshots every 1024 (768 rows in 96
    // groups, 384 on the last rank), so that a prefill rarely has to grow them (which synchronises)
@@ -18209,7 +18489,7 @@ index 25ab450..aa6b610 100644
    sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
    sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
    sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
-@@ -911,6 +1187,14 @@ void Model::Impl::spec_prefill_hidden(int L, int a, int M, const std::vector<int
+@@ -911,6 +1188,14 @@ void Model::Impl::spec_prefill_hidden(int L, int a, int M, const std::vector<int
    NVTX_RANGE("spec_hidden L%02d", L);
    Spec& sp = *spec;
    const Prefill& p = *pf;
@@ -18224,7 +18504,7 @@ index 25ab450..aa6b610 100644
    int C;
    const auto gs = pf_groups(a, M, p.rq, snaps, C);
    if (C > sp.pf_rows || (int)gs.size() > sp.pf_groups) {  // more rows than room for
-@@ -941,6 +1225,66 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
+@@ -941,6 +1226,66 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
      return spec_prefill_accept(P - kReplay, kReplay, handle, at_end, false, true);
    }
    Spec& sp = *spec;
@@ -18291,7 +18571,7 @@ index 25ab450..aa6b610 100644
    int C;
    const auto gs = pf_groups(a, M, pf->rq, snaps, C);
    const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
-@@ -985,7 +1329,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
+@@ -985,7 +1330,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
    // step's, from serve's small turns of up to --small-rows; a verify step's 1 + kDrafts), so that many bodies,
    // whatever kMaxRows (B4: the batch steps of several sessions have graphs of their own).
    constexpr int kBodies = kMaxSessRows;
@@ -18300,7 +18580,7 @@ index 25ab450..aa6b610 100644
    cudaGraphNodeParams cp{};
    cp.type = cudaGraphNodeTypeConditional;
    cp.conditional.handle = h;
-@@ -1000,6 +1344,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
+@@ -1000,6 +1345,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
      forward_rows(R, ctx, 0, nullptr, 0);
      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -18308,7 +18588,7 @@ index 25ab450..aa6b610 100644
      cert_cap = false;
    }
    mh_on = false;
-@@ -1050,7 +1395,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
+@@ -1050,7 +1396,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
      sp.draft->probe(in_d->probe, st);
      k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
    }
@@ -18318,7 +18598,7 @@ index 25ab450..aa6b610 100644
    CUDA_CHECK(cudaGetLastError());
    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
    cudaGraphExec_t e;
-@@ -1066,14 +1412,15 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
+@@ -1066,14 +1413,15 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
  
  // B3 (docs/batching.md): the batch spec step of a context bucket, drafts across sessions. The one-session
  // step's shape, with the rows laid out on the device (k_spec_in_batch), the verdicts per entry (k_sample);
@@ -18336,7 +18616,7 @@ index 25ab450..aa6b610 100644
    Spec& sp = *spec;
    // copy drafts: with DSGB10_EXACT_SOLO the batch step graph is the graph of a build without copy drafts, node for node, and
    // verify steps that carry a copy window (one entry on) run a graph of their own (cg): the bodies such a step can
-@@ -1111,14 +1458,15 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1111,14 +1459,15 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
    const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
    IfHandles hif{}, hchk{};
@@ -18355,7 +18635,7 @@ index 25ab450..aa6b610 100644
    CUDA_CHECK(cudaGetLastError());
    cudaStreamCaptureStatus cs;
    const cudaGraphNode_t* deps = nullptr;
-@@ -1140,12 +1488,13 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1140,12 +1489,13 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
      g_xbody = b >= pb;  // copy drafts: the exact kernels (DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT) in these bodies only
      g_ctail = copyt;
@@ -18372,7 +18652,7 @@ index 25ab450..aa6b610 100644
    }
    mh_on = false;
    size_t nodes = 0;
-@@ -1164,13 +1513,21 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1164,13 +1514,21 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
    std::vector<cudaGraphNode_t> tail(deps, deps + nd);
    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -18400,7 +18680,7 @@ index 25ab450..aa6b610 100644
        CopyCarry cc{};
        for (int y = 0; y < 3; ++y) cc.kv[y] = kvs0[y].carry_kv, cc.sc[y] = kvs0[y].carry_sc;
        cc.stride = KvSrc::kCarryStride;
-@@ -1181,10 +1538,29 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1181,10 +1539,29 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      tail.assign(deps, deps + nd);
      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
    }
@@ -18433,7 +18713,7 @@ index 25ab450..aa6b610 100644
      cudaGraph_t body = nullptr;
      cudaGraphNode_t node = nullptr;
      if (!noif) {
-@@ -1219,10 +1595,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1219,10 +1596,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      }
    }
    // copy drafts: the loop over the final rows before the entries' last kMaxAcc, a chunk an iteration
@@ -18446,7 +18726,7 @@ index 25ab450..aa6b610 100644
      wp.conditional.type = cudaGraphCondTypeWhile;
      wp.conditional.size = 1;
      cudaGraphNode_t wn;
-@@ -1230,7 +1606,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1230,7 +1607,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      cudaGraph_t body = wp.conditional.phGraph_out[0];
      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
      sp.draft->accept(sp.mh, sp.clp, sp.clp + 1, st, sp.clp + 8, sp.clp + 2, sp.clp + 3);
@@ -18455,7 +18735,7 @@ index 25ab450..aa6b610 100644
      CUDA_CHECK(cudaGetLastError());
      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
      size_t kn = 0;
-@@ -1252,16 +1628,20 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1252,16 +1629,20 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
      for (int S = 1; S <= sp.bents; ++S) {
        cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
@@ -18486,7 +18766,7 @@ index 25ab450..aa6b610 100644
        }
        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
        size_t kn = 0;
-@@ -1299,10 +1679,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1299,10 +1680,13 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
    if (!cg) sp.bnodes = nodes;
    // the gates, one kernel over the entries on, then the publication
    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
@@ -18495,14 +18775,16 @@ index 25ab450..aa6b610 100644
 -                                          out_h);
 -  k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
 +  static_assert(ops::kMaxSess <= 1024, "k_spec_gate_batch_all: a thread per entry");
-+  static const float surv_pow_b = getenv("DSGB10_SURV_POW") ? (float)atof(getenv("DSGB10_SURV_POW")) : 1.0f;
++  static const float surv_pow_b = getenv("DSGB10_BATCH_SURV_POW") ? (float)atof(getenv("DSGB10_BATCH_SURV_POW"))
++                                : (getenv("DSGB10_SURV_POW") ? (float)atof(getenv("DSGB10_SURV_POW")) : 1.0f);
++  static const float surv_pow_hi = getenv("DSGB10_SURV_POW_HI") ? (float)atof(getenv("DSGB10_SURV_POW_HI")) : 0.f;
 +  k_spec_gate_batch_all<<<1, 1024, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), dspark::kDraftStride, sp.draft->batch_survival(0), 2 * dspark::kDraftStride,
-+                                          out_h, surv_pow_b);
++                                          out_h, surv_pow_b, surv_pow_hi);
 +  k_spec_publish_batch<<<1, 1024, 0, st>>>(in_d, out_h);
    CUDA_CHECK(cudaGetLastError());
    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
    cudaGraphExec_t e;
-@@ -1334,6 +1715,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
+@@ -1334,6 +1718,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
    gmap.emplace(ctx, e);
    if (cg) sp.cnodes = nodes;
    CUDA_CHECK(cudaMemGetInfo(&free1, &total));
@@ -18512,7 +18794,7 @@ index 25ab450..aa6b610 100644
    if (rank == 0 && !sp.quiet)
      std::printf("spec: the batch step graph of context %d (%d entries, %zu nodes in its bodies) in %.2f s (CPU), %.1f "
                  "MiB of device memory\n", ctx, sp.bents, nodes, (double)(clock() - t0) / CLOCKS_PER_SEC,
-@@ -1457,33 +1841,83 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
+@@ -1457,33 +1844,83 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
  
  // ---- B3: batch spec steps ----------------------------------------------------------------------------
  
@@ -18615,7 +18897,7 @@ index 25ab450..aa6b610 100644
    }
    in.copy_cap = std::max(1, std::min(b.copy_cap, spec_row_cap()));
    if (in.copy_on) {
-@@ -1498,7 +1932,7 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
+@@ -1498,7 +1935,7 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
    if (!spec) die("model: batch spec step without bind_spec");
    if (spec->bents < 2) die("model: batch spec steps need Options::slots > 1");
    if (b.n < 1 || b.n > spec->bents) die("model: a batch spec step of %d entries (at most %d)", b.n, spec->bents);
@@ -18624,7 +18906,7 @@ index 25ab450..aa6b610 100644
    for (int k = 0; k < b.n; ++k) {
      if (!b.on[k]) continue;
      ++S;
-@@ -1507,12 +1941,21 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
+@@ -1507,12 +1944,21 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
        if (b.on[q] && b.slot[q] == b.slot[k]) die("model: batch spec entries %d and %d share slot %d", q, k, b.slot[k]);
      if (b.cap[k] < 0 || b.cap[k] > ops::kDrafts || 1 + b.cap[k] > kMaxSessRows)
        die("model: batch spec entry %d with %d drafts", k, b.cap[k]);
@@ -18647,7 +18929,7 @@ index 25ab450..aa6b610 100644
      die("model: a batch spec step of %d entries whose next rows could reach %d (cap %d, budget %d)", S, rows, spec_row_cap(),
          b.budget);
    return S;
-@@ -1525,14 +1968,18 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
+@@ -1525,14 +1971,18 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
    if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
    ops::StepIn& in = in_h[n % ops::kInSlots];
    int R = 0, pos_last = 0;
@@ -18671,7 +18953,7 @@ index 25ab450..aa6b610 100644
      in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
    }
    for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
-@@ -1546,7 +1993,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
+@@ -1546,7 +1996,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
      e_seq += 2;
      in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
      if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
@@ -18680,7 +18962,7 @@ index 25ab450..aa6b610 100644
    }
    const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
    const int slot = (int)(n % ops::kOutSlots);
-@@ -1584,8 +2031,9 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
+@@ -1584,8 +2034,9 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
      late.on = true, late.any = true, late.batch = true;
      late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
    }
@@ -18692,7 +18974,7 @@ index 25ab450..aa6b610 100644
    const int slot = (int)(n % ops::kOutSlots);
    CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
    CUDA_CHECK(cudaGraphLaunch(e, st));
-@@ -1602,6 +2050,7 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
+@@ -1602,6 +2053,7 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
  void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) { d_->bind_spec(wf, draft); }
  int Model::spec_batch_entries() const { return d_->spec ? d_->spec->bents : 0; }
  int Model::spec_batch_rows() const { return detail::spec_row_cap(); }
@@ -20079,7 +20361,7 @@ index 1449859..9ccbf78 100644
 +add_executable(co_prefill_test EXCLUDE_FROM_ALL tests/co_prefill_test.cpp)
 +target_compile_options(co_prefill_test PRIVATE -UNDEBUG)
 diff --git c/ds41f-4xgx10-switchless/engine/server/cmd.cpp i/ds41f-4xgx10-switchless/engine/server/cmd.cpp
-index 968c8b2..36ba813 100644
+index 968c8b2..036369a 100644
 --- c/ds41f-4xgx10-switchless/engine/server/cmd.cpp
 +++ i/ds41f-4xgx10-switchless/engine/server/cmd.cpp
 @@ -9,6 +9,8 @@
@@ -20448,7 +20730,7 @@ index 968c8b2..36ba813 100644
          const int a = ahead ? run_rows[k] : 0;
          const int room = model::ops::kCopyTok / nc;
          const int want = std::min(1 + a + width, room);
-@@ -898,8 +1012,59 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -898,8 +1012,70 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
        for (int w = nw; w < model::ops::kCopyWin; ++w) b.copy[w].ent = -1, b.copy[w].n = 0;
        b.copy_on = s.copy = nw > 0;
      }
@@ -20458,13 +20740,13 @@ index 968c8b2..36ba813 100644
 +    // Always send an empty descriptor on a shared miss, including the drain.
 +    const bool windows = c.shared && !given && !s.mixed;
 +    if (pending || windows) {
-+      struct Control {
++      // Wave 74A: Split tiny ~600B ControlHdr from variable-length copy_tok (avoids 66KB TCP allgather on every step!).
++      struct ControlHdr {
 +        model::ops::BucketCosts costs;
 +        float lam;
-+        int bound, enabled, cap, launch;
++        int bound, enabled, cap, launch, tok_n;
 +        uint64_t mask[16];
 +        model::ops::CopyWin win[model::ops::kCopyWin];
-+        int32_t tok[model::ops::kCopyTok];
 +      } local{}, all[4];
 +      local.costs = costs;
 +      local.lam = lam;
@@ -20476,15 +20758,27 @@ index 968c8b2..36ba813 100644
 +        local.bound = b.pos_bound;
 +        local.enabled = b.copy_on;
 +        local.cap = b.copy_cap;
++        int tn = 0;
++        if (b.copy_on) {
++          for (int w = 0; w < model::ops::kCopyWin; ++w)
++            if (b.copy[w].ent >= 0 && b.copy[w].n > 0)
++              tn = std::max(tn, b.copy[w].off + b.copy[w].n);
++        }
++        local.tok_n = tn;
 +        std::copy_n(b.copy, model::ops::kCopyWin, local.win);
-+        std::copy_n(b.copy_tok, model::ops::kCopyTok, local.tok);
 +      }
 +      if (wd.diag) {
 +        // Pre-launch rendezvous. No device rows or Engram ticket yet.
 +        wd.step = n_launch, wd.active = local.mask[0], wd.copies = 0, wd.rows = 0, wd.engram = 0;
 +      }
 +      wd.started = now_s();
-+      ring->allgather_host(&local, all, windows ? sizeof(Control) : offsetof(Control, bound));
++      ring->allgather_host(&local, all, windows ? sizeof(ControlHdr) : offsetof(ControlHdr, bound));
++      if (windows && all[0].enabled && all[0].tok_n > 0) {
++        const int tn = all[0].tok_n;
++        std::vector<int32_t> tok_all((size_t)4 * tn);
++        ring->allgather_host(b.copy_tok, tok_all.data(), (size_t)tn * sizeof(int32_t));
++        std::copy_n(tok_all.data(), tn, b.copy_tok);
++      }
 +      wd.started = 0;
 +      costs = all[0].costs;
 +      lam = all[0].lam;
@@ -20498,7 +20792,6 @@ index 968c8b2..36ba813 100644
 +        b.copy_on = s.copy = all[0].enabled;
 +        b.copy_cap = all[0].cap;
 +        std::copy_n(all[0].win, model::ops::kCopyWin, b.copy);
-+        std::copy_n(all[0].tok, model::ops::kCopyTok, b.copy_tok);
 +      }
 +    }
 +    if (economic) {
@@ -20509,7 +20802,7 @@ index 968c8b2..36ba813 100644
      s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
      s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
      q.push_back(s);
-@@ -907,10 +1072,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -907,10 +1083,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
    // the next step may be queued before the one running ends when every entry decoding fits it: its
    // rows start at most where the running step's end (every draft accepted), at or below feed
    auto fits = [&] {
@@ -20526,7 +20819,7 @@ index 968c8b2..36ba813 100644
        ++any;
      }
      return any > 0;
-@@ -924,47 +1094,99 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -924,47 +1105,99 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
    uint64_t prev_id = 0;
    int prev_R = 0;
    bool sw_exit = false;  // copy drafts: the entry leaves for the speculative loop after the step queued
@@ -20634,7 +20927,7 @@ index 968c8b2..36ba813 100644
          rate[k].add(c, er, sr);
          if (src[k]) ++src[k]->idle;
        }
-@@ -973,25 +1195,29 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -973,25 +1206,29 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
        bool stop = false;
        int u = 0;
        for (int j = 0; j < er && !stop; ++j) {
@@ -20669,7 +20962,7 @@ index 968c8b2..36ba813 100644
        ending[k] = 1;
        if (!q.empty() && q.front().on[k]) {  // its rows in the step queued still run: the KV of its last token too
          pend[k] = 1;
-@@ -999,6 +1225,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -999,6 +1236,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
          pend[k] = 0;
        } else {
          const int kv_end = H[k] <= F[k] ? H[k] + 1 : F[k] + 1;
@@ -20682,7 +20975,7 @@ index 968c8b2..36ba813 100644
          snaps(k, kv_end);
          finish(k, kv_end);
        }
-@@ -1026,7 +1258,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -1026,7 +1269,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
        int left = 0, k1 = -1;
        for (int k = 0; k < n; ++k)
          if (live[k] && !ending[k]) ++left, k1 = k;
@@ -20691,7 +20984,7 @@ index 968c8b2..36ba813 100644
          end[k1].why = kEndPause;
          ending[k1] = 1;
          if (!q.empty() && q.front().on[k1]) {
-@@ -1044,7 +1276,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
+@@ -1044,7 +1287,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
        launch(false, false);
        late_rows(q.back());
      }
@@ -20700,7 +20993,7 @@ index 968c8b2..36ba813 100644
      g_t_launch.push_back(now_s());
    }
    m.use_slot(slot0);
-@@ -1079,7 +1311,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
+@@ -1079,7 +1322,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
      } else if (c.op == kCmdBatch || c.op == kCmdSpecBatch) {
        std::vector<BatchEntry> e(c.n);
        bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), rank);
@@ -20709,7 +21002,7 @@ index 968c8b2..36ba813 100644
        else batch_loop(m, c, e, wd, nullptr);
      } else if (c.op == kCmdBatchTf) {
        std::vector<BatchEntry> e;
-@@ -1111,6 +1343,21 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
+@@ -1111,6 +1354,21 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
          bcast_payload(ring, img.data(), img.size() * 2, rank);
          m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());
        }
@@ -21441,7 +21734,7 @@ index 567127f..6fe770d 100644
                    "%016llx; the first %d tokens equal the golden continuation\n",
                    k, s.slot, s.ctx, s.ced ? ", CED" : "", s.out.size(), ends[k].fed, ends[k].why,
 diff --git c/ds41f-4xgx10-switchless/engine/server/serve.cpp i/ds41f-4xgx10-switchless/engine/server/serve.cpp
-index ef94d33..fc2743c 100644
+index ef94d33..b7c5af0 100644
 --- c/ds41f-4xgx10-switchless/engine/server/serve.cpp
 +++ i/ds41f-4xgx10-switchless/engine/server/serve.cpp
 @@ -209,10 +209,15 @@ class Io {
@@ -21521,7 +21814,7 @@ index ef94d33..fc2743c 100644
      if (it->second.slot >= 0) slot_[it->second.slot] = 0;
      sess_.erase(it);
    }
-@@ -926,14 +947,59 @@ class Server {
+@@ -926,14 +947,72 @@ class Server {
      if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
    }
  
@@ -21549,26 +21842,39 @@ index ef94d33..fc2743c 100644
 +    return active >= min_s && prompts < max_slots;
 +  }
 +
-+  bool co_candidate(const Request& rq) const {
++  static int co_max_n_val() {
++    static const int v = [] {
++      const char* e = getenv("DSGB10_CO_MAX_N");
++      int x = e && *e ? atoi(e) : kReplay - 1;
++      return std::clamp(x, kReplay - 1, 2048);
++    }();
++    return v;
++  }
++  static bool co_enabled() {
 +    static const bool enabled = [] {
 +      const char* flag = getenv("DSGB10_CO_PREFILL");
 +      return (!flag || atoi(flag) != 0) && !getenv("DSGB10_FEAT_DUMP") && !getenv("DSGB10_ROUTE_DUMP");
 +    }();
-+    static const int co_max_n = [] {
-+      const char* e = getenv("DSGB10_CO_MAX_N");
-+      int v = e && *e ? atoi(e) : kReplay - 1;
-+      return std::clamp(v, kReplay - 1, 256);
-+    }();
++    return enabled;
++  }
++  bool co_candidate(const Request& rq) const {
 +    const int n = (int)rq.prompt.size();
-+    return enabled && !rq.h.base_session_id && rq.spans.empty() && n <= co_max_n && n > o_.small_rows &&
++    return co_enabled() && !rq.h.base_session_id && rq.spans.empty() && n <= co_max_n_val() && n > o_.small_rows &&
 +           model::co_fits(0, n, o_.prefill_rows);
++  }
++  bool co_parent_in_flight(uint64_t base_sid) const {
++    if (!base_sid) return false;
++    for (const Flight& f : co_) if (f.rq.h.session_id == base_sid) return true;
++    return false;
 +  }
 +
    // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
    // no slot can be had (every slot's session in flight, and no time-slicing); else started.
    void admit(Request&& rq) {
 +    // Resolve dependent forks only after the parent has real KV.
-+    if (!co_.empty() && (!co_candidate(rq) || !model::co_fits(co_rows_, (int)rq.prompt.size(), o_.prefill_rows)))
++    if (!co_.empty() && (co_parent_in_flight(rq.h.base_session_id) ||
++                         (!rq.spans.empty()) ||
++                         (!rq.h.base_session_id && !co_candidate(rq))))
 +      flush_co();
      if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
      const auto it = sess_.find(rq.h.session_id);
@@ -21583,7 +21889,7 @@ index ef94d33..fc2743c 100644
      start(std::move(rq));
    }
  
-@@ -1099,9 +1165,40 @@ class Server {
+@@ -1099,9 +1178,40 @@ class Server {
                  : pl.how == kSnap       ? std::max(0, q - 127)
                  : pl.how == kEnd        ? src->end_dec_lo
                                          : src->dec_lo;
@@ -21625,7 +21931,7 @@ index ef94d33..fc2743c 100644
      // ---- the prompt's tokens (Engram hashes 3 positions back), with the state operations, in the slot
      {
        Cmd c{};
-@@ -1156,7 +1253,33 @@ class Server {
+@@ -1156,7 +1266,48 @@ class Server {
        if (!f.rq.spans.empty()) images(f.rq);
        tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
      }
@@ -21643,12 +21949,27 @@ index ef94d33..fc2743c 100644
 +      S->dec_lo = dec_lo_pre;  // decode chunks run all 40 layers (no CED replay needed)
 +      return true;
 +    }
-+    // Defer only whole text chunks that solo would run on the many-row path.
++    // Defer cold or warm whole text chunks that solo would run on the many-row path.
 +    // The slot is protected by flying_ and is not a slice victim (not in rot_).
-+    if (!resume && co_candidate(f.rq) && (n - q > o_.small_rows || lvl >= 1) &&
++    const int rem_co = n - q;
++    const bool co_warm_ok = q > 0 && co_enabled() && f.rq.spans.empty() &&
++                            dec_lo_pre != kNever && snap_dec_ok && ring_dec_ok &&
++                            rem_co > o_.small_rows && rem_co <= co_max_n_val();
++    const bool co_cold_ok = !q && co_candidate(f.rq);
++    int cur_lin = 0;
++    for (const Flight& cf : co_) {
++      const int cr = (int)cf.rq.prompt.size() - cf.q;
++      if (!(cf.q == 0 && cr <= 256)) cur_lin += std::min(cf.q, 127) + cr;
++    }
++    const int add_lin = (q == 0 && rem_co <= 256) ? 0 : (std::min(q, 127) + rem_co);
++    const bool co_room = model::co_fits(co_rows_, rem_co, o_.prefill_rows) &&
++                         (cur_lin + add_lin <= o_.prefill_rows + 127);
++    if (!resume && (co_cold_ok || co_warm_ok) && (rem_co > o_.small_rows || lvl >= 1) &&
 +        (!co_.empty() || !ready_.empty() || !wait_.empty() || io_.submit_waiting())) {
++      if (!co_room) flush_co();
++      S->dec_lo = dec_lo_pre;  // co_prefill runs all 40 layers (no CED replay needed)
 +      S->pf = q <= src_pf ? n : src_pf;
-+      co_rows_ += n - q;
++      co_rows_ += rem_co;
 +      co_.push_back(std::move(f));
 +      if (co_.size() == slot_.size()) flush_co();
 +      return false;
@@ -21659,7 +21980,7 @@ index ef94d33..fc2743c 100644
      int pos = q;
      model::SampleOut first{};
      int first_row = 0;
-@@ -1192,7 +1315,7 @@ class Server {
+@@ -1192,7 +1343,7 @@ class Server {
          first = m_.wait(k);
          tu.rows_ms += m_.last_gpu_ms();
          first_row = R - 1;
@@ -21668,7 +21989,7 @@ index ef94d33..fc2743c 100644
        } else {
          c.op = kCmdPrefill;
          c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0);
-@@ -1233,6 +1356,7 @@ class Server {
+@@ -1233,6 +1384,7 @@ class Server {
      };
      if (cancelled || Io::cancelled(f.rq)) {
        drain();
@@ -21676,7 +21997,7 @@ index ef94d33..fc2743c 100644
        return ended(f, fe::kCancelled);
      }
  
-@@ -1241,6 +1365,7 @@ class Server {
+@@ -1241,6 +1393,7 @@ class Server {
      tokens(f.rq, first, first_row);
      f.out.push_back(tok0);
      drain();
@@ -21684,7 +22005,7 @@ index ef94d33..fc2743c 100644
      tu.ops_gpu_ms = m_.mark_ms(0, 1);
      if (tu.pending) tu.add_split(m_);  // the last chunk's
      tu.tail_ms = 1e3 * (now_s() - t_first);
-@@ -1255,11 +1380,131 @@ class Server {
+@@ -1255,11 +1408,141 @@ class Server {
        S->pe_snap = n;
        issue(c);
      }
@@ -21796,6 +22117,16 @@ index ef94d33..fc2743c 100644
 +      Session& s = sess_.at(f.rq.h.session_id);
 +      s.hist = f.rq.prompt;
 +      s.w = std::max(s.w, (int)s.hist.size());
++      const int fn = (int)s.hist.size();
++      if (fn >= 128 && fn != s.pe_snap) {
++        Cmd sc{};
++        sc.op = kCmdState;
++        sc.slot = s.slot;
++        if (s.pe_snap >= 0) sc.ops[sc.n_ops++] = {kStDropSnap, s.h, s.pe_snap, 0};
++        sc.ops[sc.n_ops++] = {kStSnap, s.h, fn, 0};
++        s.pe_snap = fn;
++        issue(sc);
++      }
 +      f.tu.chunks = 1;
 +      std::copy_n(shared.pf, 4, f.tu.pf);
 +      f.t_first = now_s();
@@ -21817,7 +22148,7 @@ index ef94d33..fc2743c 100644
    // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
    void images(const Request& rq) {
      const double t0 = now_s();
-@@ -1289,7 +1534,12 @@ class Server {
+@@ -1289,7 +1572,12 @@ class Server {
      return (int)std::min<int64_t>((int64_t)rq.prompt.size() + rq.h.max_new_tokens, INT32_MAX / 2);
    }
    int need_of(const Flight& f) const { return std::min(need_of(f.rq), o_.max_ctx); }
@@ -21831,7 +22162,7 @@ index ef94d33..fc2743c 100644
    }
    bool fits(int s, int need) const { return need <= m_.slot_ctx(s); }
    // A slot for a session that holds none, among those that hold `need` positions (with big slots, the small
-@@ -1312,6 +1562,7 @@ class Server {
+@@ -1312,6 +1600,7 @@ class Server {
      }
      if (best >= 0 || o_.slice <= 0) return best;
      for (auto it = rot_.rbegin(); it != rot_.rend(); ++it) {
@@ -21839,7 +22170,7 @@ index ef94d33..fc2743c 100644
        const auto x = sess_.find(it->rq.h.session_id);
        if (x != sess_.end() && x->second.slot >= 0 && !keep.count(x->first) && fits(x->second.slot, need))
          return x->second.slot;
-@@ -1343,16 +1594,17 @@ class Server {
+@@ -1343,16 +1632,17 @@ class Server {
          later.push_back(std::move(f));
          continue;
        }
@@ -21859,7 +22190,7 @@ index ef94d33..fc2743c 100644
      else decode_batch(fl, turns, why);
      std::vector<Flight> paused;
      for (size_t k = 0; k < fl.size(); ++k) {
-@@ -1361,6 +1613,7 @@ class Server {
+@@ -1361,6 +1651,7 @@ class Server {
        else if (why[k] == kTurn) rot_.push_back(std::move(fl[k]));
        else finish(fl[k], why[k]);
      }
@@ -21867,7 +22198,7 @@ index ef94d33..fc2743c 100644
      for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
    }
  
-@@ -1386,6 +1639,12 @@ class Server {
+@@ -1386,6 +1677,12 @@ class Server {
      c.slot = S->slot;
      c.pos0 = pos;
      c.tokens[0] = f.out.back();
@@ -21880,7 +22211,7 @@ index ef94d33..fc2743c 100644
      c.sp = f.sp;
      c.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
      c.limit = m_.slot_ctx(S->slot);
-@@ -1394,8 +1653,8 @@ class Server {
+@@ -1394,8 +1691,8 @@ class Server {
      c.ahead = 1;
      c.handle = S->h;
      c.snap_every = o_.snap_every;
@@ -21891,7 +22222,7 @@ index ef94d33..fc2743c 100644
      c.spec_thresh = o_.spec_thresh;
      std::copy(o_.spec_cost, o_.spec_cost + 3, c.spec_cost);
      c.spec_gate = o_.spec_gate;
-@@ -1446,19 +1705,36 @@ class Server {
+@@ -1446,19 +1743,36 @@ class Server {
    // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
    void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why) {
      const int n = (int)fl.size();
@@ -21932,7 +22263,7 @@ index ef94d33..fc2743c 100644
        x.n_stop = (int)f.rq.stop.size();
        std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
        x.sp = f.sp;
-@@ -1471,7 +1747,14 @@ class Server {
+@@ -1471,7 +1785,14 @@ class Server {
      c.flags = o_.spec ? kBatchSolo : 0;
      if (drafts) {
        c.spec = 1;
@@ -21948,7 +22279,7 @@ index ef94d33..fc2743c 100644
        c.spec_thresh = o_.spec_thresh;
        std::copy(o_.spec_cost, o_.spec_cost + 3, c.spec_cost);
        c.spec_gate = o_.spec_gate;
-@@ -1480,12 +1763,26 @@ class Server {
+@@ -1480,12 +1801,26 @@ class Server {
      const double t_dec = now_s();
      issue(c);
      bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
@@ -21976,7 +22307,7 @@ index ef94d33..fc2743c 100644
      int gone = 0;
      auto end_now = [&](Flight& f, uint32_t reason) {
        done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
-@@ -1494,15 +1791,26 @@ class Server {
+@@ -1494,15 +1829,26 @@ class Server {
      };
      const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
        Flight& f = fl[k];
@@ -22006,7 +22337,7 @@ index ef94d33..fc2743c 100644
        if (f.t_done > 0) return;  // never: an ended request has no further token
        const int32_t t = o.row[row].token;
        tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
-@@ -1511,40 +1819,70 @@ class Server {
+@@ -1511,40 +1857,70 @@ class Server {
        // ends, which frees one (its session no longer in flight)
        const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
        if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
@@ -22083,7 +22414,7 @@ index ef94d33..fc2743c 100644
                 : x.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
                 : x.why == kEndContext                          ? fe::kContext
                 : (int)f.out.size() >= max_new                  ? fe::kLength
-@@ -1623,9 +1961,11 @@ class Server {
+@@ -1623,9 +1999,11 @@ class Server {
      const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
      const DecodeEnd* de = &f.de;
      if (de->vsteps) {
@@ -22098,7 +22429,7 @@ index ef94d33..fc2743c 100644
        std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
                    "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f); GPU ms by rows:",
                    (unsigned long long)h.req_id, de->vsteps, (double)de->verified / de->vsteps,
-@@ -1681,6 +2021,8 @@ class Server {
+@@ -1681,6 +2059,8 @@ class Server {
    const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
    std::map<uint64_t, Session> sess_;
    std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
@@ -22107,7 +22438,7 @@ index ef94d33..fc2743c 100644
    std::deque<Flight> rot_;      // requests between their first token and their end, in turn
    std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                               // those waiting for a slot
-@@ -1711,6 +2053,11 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
+@@ -1711,6 +2091,11 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
    Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
    std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
                o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);

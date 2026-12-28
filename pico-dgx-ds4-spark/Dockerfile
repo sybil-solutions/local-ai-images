@@ -1,17 +1,19 @@
 # ghcr.io/sybil-solutions/pico-dgx-ds4-spark:
 #   DeepSeek-V4.1-Flash-1214 custom CUDA/C++20 + RoCEv2 engine (Picom-code/pico-dgx-ds4, MIT)
-#   with climb1214 E01-E133 (Waves 52-62) multi-concurrency optimizations and dsfront OpenAI-compatible HTTP
+#   with climb1214 E01-E146 (Waves 52-80) multi-concurrency optimizations and dsfront OpenAI-compatible HTTP
 #   server, built for 4x NVIDIA DGX Spark (GB10, sm_121a, linux/arm64).
 #
 # 100% MIT-licensed open-source stack:
 #   upstream   Picom-code/pico-dgx-ds4 @ 922dddb1a35e521148022ee11264632da1f0ddc0 (MIT)
-#   patch/     climb1214.patch (E01-E133 / Waves 52-62: up to 1024 slots / WIDE1024, SP4 sequence-parallel
-#              decode from R>=192, online64_w8_pipe sparse attention with window-block prefetch,
+#   patch/     climb1214.patch (E01-E146 / Waves 52-80: up to 1024 slots / WIDE1024, SP4 sequence-parallel
+#              decode from R>=192, online64_w8_pipe sparse attention with window-block prefetch & 64-bit live_mask,
 #              4x sfb scale dedup in k_gemm_fp8/k_gemm16/wob3_exact, parallel-load + local-L2
-#              sum8_bf16/sum4_f32, k_sample STACK:24608->24, tail-clamped HEAD_BN128, markov_kernel_v2,
-#              YOCO CED_MIN_BATCH=512, FP8xFP8 DSpark LM head & accept GEMM, fused FP8 DSpark AR+hc_post,
+#              sum8_bf16/sum4_f32, k_sample STACK:24608->24, tail-clamped HEAD_BN128=2, markov_kernel_v2 + FUSE_CF,
+#              YOCO CED_MIN_BATCH=640, FP8xFP8 DSpark LM head & accept GEMM, fused FP8 DSpark AR+hc_post,
 #              lossless pause emit-ahead & cross-slice draft preservation, lock-free dsfront + /tokenize,
-#              mass-weighted OEA-Cap, and full-129,280-vocab float64 KL capture/comparison harness)
+#              split 600B ControlHdr for zero-overhead COPY_SHARED, Warm+Cold Long Co-Prefill up to 2048 rows,
+#              per-tier SURV_POW / SURV_POW_HI, exact-encoder OEA_DROP_TAIL=2 + fast router_topk bypass +
+#              PF_SINGLE_MINM=128 decoder-only replay OEA, and full-129,280-vocab float64 KL harness)
 #   frontend   dsfront (Rust OpenAI-compatible HTTP/SSE server, built --locked from Cargo.lock)
 #   cfmlp      cfmlp_1214.bin (5.5 KB trained draft-confidence MLP for DeepSeek-V4.1-Flash-1214)
 #
@@ -71,14 +73,14 @@ LABEL org.opencontainers.image.source="https://github.com/sybil-solutions/local-
 LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.description="pico-dgx-ds4 (climb1214): DeepSeek-V4.1-Flash-1214 4x DGX Spark (GB10, sm_121a, arm64) CUDA/RoCEv2 engine + dsfront OpenAI API"
 LABEL ai.omarchy.engine="pico-dgx-ds4"
-LABEL ai.omarchy.engine.version="climb1214-e133"
+LABEL ai.omarchy.engine.version="climb1214-e146"
 LABEL ai.omarchy.hardware="dgx-spark"
 LABEL ai.omarchy.cuda.archs="12.1a"
 LABEL ai.omarchy.model.repo="deepseek-ai/DeepSeek-V4.1-Flash-1214"
 LABEL ai.omarchy.model.revision="8108c1f477ea07125394e8be834696f6f9b13cfe"
 LABEL pico.upstream.repo="Picom-code/pico-dgx-ds4" \
       pico.upstream.commit="922dddb1a35e521148022ee11264632da1f0ddc0" \
-      pico.patch.sha256="432ccc60d146dc63b2f06d227df292acde8d14f7f3f8a9f56733b70c50d93ce9" \
+      pico.patch.sha256="0bde0ac48c9857f4bddbabb97fea6753b166aaa7fb9d592d0a9e0a9a44100787" \
       pico.cfmlp.sha256="23ac86693f9c4ca26e3f0e801823bc0de8bdbaf91179543d14ff5dbcf7ef4d24"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
