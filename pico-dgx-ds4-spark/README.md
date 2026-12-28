@@ -21,7 +21,7 @@ Select via `-e PICO_TRACK=...`:
 
 | Track | Quality Gate (Full 129,280-Vocab Float64 KL vs Lossless) | Behavior |
 |---|---|---|
-| `lossless` *(default)* | `0.00000 nats` (100% bit-exact) | Unmodified routing, FP32 reduce-scatter (`OEA` off) |
+| `lossless` *(default)* | **`32/32 PASS`** C32 gate · 100% unmodified target (`OEA` off, `FP4=0`, `TOPP` off, `KMAX=2048`, `RELAX=0`, FP32 RS) | 6/6 lab gates (`704.7K` needle `9,011 t/s`, C1 `68.0`), 3-wave sweep (`C1 69.8 / C2 99.8 / C4 127.7 / C8 163.8`), blended (`C16 304 / C32 372 / C64 459 / C128 628 t/s`, 0 errors) |
 | `kld80` | `0.0656 nats` | Mass-weighted `OEA_CAP=80,2,16` + BF16-RS (exact at `C1`) |
 | `kld64` (`E133`) | `0.0925 nats` (`<= 0.1000` PASS; `31/32` C32 gate) | 40-layer convex `OEA` (`+2` margin) + Waves 52–62 bit-exact kernels + YOCO `CED=512` + `DRAFT_CHAIN=5` + `COPY=1` + SP4/FP8 AG (exact at `C1`) |
 
