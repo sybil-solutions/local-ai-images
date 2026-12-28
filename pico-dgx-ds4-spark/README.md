@@ -6,9 +6,9 @@ Native CUDA/C++20 + RoCEv2 serving image for **`deepseek-ai/DeepSeek-V4.1-Flash-
 
 - **100% MIT-licensed open-source stack.**
 - **Upstream engine:** [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) pinned at `922dddb1a35e521148022ee11264632da1f0ddc0` (tarball `sha256:4f6cf4c0900158ca993fd0d8cd0b851708e8d688cef1a4843c8da2bf901a0432`).
-- **Multi-concurrency patch (`patch/climb1214.patch`, E01–E63):**
+- **Multi-concurrency patch (`patch/climb1214.patch`, E01–E133 / Waves 52–62):**
   - Up to 1,024 active slots (`PICO_SLOTS=256` default for `14–15 GiB` RAM headroom, configurable to `1024`) & `WIDE1024` CUDA-graph buckets with SP4 sequence-parallel decode from `R >= 192` (`DSGB10_WIDE_SP4=192`).
-  - Online 8-warp pipelined sparse attention (`DSGB10_ATTN_FAST=6`), fused MoE/attention direct-to-ring reduce-scatter staging, 2-barrier `DSGB10_AR_PIPE2_MIN=256`, adaptive MoE tiles (`DSGB10_MOE_DOWN_PIPE=2`, `DSGB10_MOE_BM_MAX32=512`), and `DSGB10_FP8_M64=23`.
+  - Online 8-warp pipelined sparse attention (`DSGB10_ATTN_FAST=6`) with window-block prefetch (`REG:125, STACK:0`), 4× `sfb` scale deduplication in `k_gemm_fp8`/`k_gemm16`/`wob3_exact` (`-35..48` regs), parallel-load + local-L2 `sum8_bf16`/`sum4_f32` collective reductions, `k_sample` stack elimination (`STACK:24608->24`), tail-clamped `HEAD_BN128`, `markov_kernel_v2`, exact YOCO `CED_MIN_BATCH=512`, fused MoE/attention direct-to-ring reduce-scatter staging, 2-barrier `DSGB10_AR_PIPE2_MIN=256`, and adaptive MoE tiles (`DSGB10_MOE_DOWN_PIPE=2`, `DSGB10_MOE_DOWN_G=1`, `DSGB10_MOE_BM_MAX32=512`).
   - Wide DSpark drafter optimizations (`-44%` draft-pass latency): FP8×FP8 tensor-core draft LM head (`DSGB10_DRAFT_HEAD8_FP8=1`), fused FP8 AR+`hc_post` (`DSGB10_DRAFT_AR_FP8=1`) with direct BF16 RDMA staging (`DSGB10_DRAFT_STAGE=1`), single-launch 2-warp `decode_prep` (`DSGB10_DRAFT_PREP1=1`), 1-split SWA (`DSGB10_DRAFT_ATTN1=1`), FP8×FP8 accept GEMM (`DSGB10_DRAFT_ACC_GEMM=1`), L2-swizzled native `fp8x4` `markov_kernel` (`DSGB10_MARKOV_SWIZZLE=1`), and parallel `k_spec_gate_batch_all`.
   - Lossless continuous-batching pause fixes: Pause Emit-Ahead (`DSGB10_PAUSE_EMIT_AHEAD=1`, emits tokens from already-in-flight `Step i+1` instead of discarding them on `ctl_pause`) and Cross-Slice Draft Preservation (`DSGB10_PAUSE_KEEP_DRAFTS=1`, verifies preserved drafts losslessly on Step 0 of resumed slices).
   - Lock-free `dsfront` session planning and finish preparation outside the session mutex.
@@ -23,7 +23,7 @@ Select via `-e PICO_TRACK=...`:
 |---|---|---|
 | `lossless` *(default)* | `0.00000 nats` (100% bit-exact) | Unmodified routing, FP32 reduce-scatter (`OEA` off) |
 | `kld80` | `0.0656 nats` | Mass-weighted `OEA_CAP=80,2,16` + BF16-RS (exact at `C1`) |
-| `kld64` (`S4-E63`) | `0.0983 nats` (`<= 0.1000` PASS) | 40-layer convex `OEA_E60` + SP4/FP8 AG (`C32 897.7`, `C64 1,434.5`, `C128 2,094.9` agg tok/s; 36.8k cold prefill `10,778` tok/s) |
+| `kld64` (`E133`) | `0.0925 nats` (`<= 0.1000` PASS; `31/32` C32 gate) | 40-layer convex `OEA` (`+2` margin) + Waves 52–62 bit-exact kernels + YOCO `CED=512` + `DRAFT_CHAIN=5` + `COPY=1` + SP4/FP8 AG (exact at `C1`) |
 
 ## Quickstart (4× DGX Spark)
 
