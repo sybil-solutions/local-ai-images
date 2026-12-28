@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from functools import cache
@@ -181,14 +182,27 @@ class GateLinear(ReplicatedLinear):
         # Filled in by process_weights_after_loading. Not persistent: it is
         # derived from `weight` rather than loaded from a checkpoint.
         self.register_buffer("_bf16x3_weight", None, persistent=False)
-        if self._rocm_bf16x3_weight_eligible:
+        self.register_buffer("_sm120_bf16x2_weight", None, persistent=False)
+        self._sm120_bf16x2_eligible = (
+            os.environ.get("VLLM_HY41_BF16X2_ROUTER", "1") == "1" and
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.is_unquantized
+            and not bias
+            and not batch_invariant
+            and self.weight.dtype == torch.float32
+        )
+        if self._rocm_bf16x3_weight_eligible or self._sm120_bf16x2_eligible:
             # Safe to swap after create_weights() because
             # UnquantizedLinearMethod holds no per-layer state. Asserted
             # because the swap would silently drop quantization if a
             # quant_config were ever plumbed into this layer.
             assert isinstance(self.quant_method, UnquantizedLinearMethod)
             self.quant_method = _GateLinearMethod()
-            logger.info_once("Enabled ROCm BF16x3 router GEMM.")
+            if self._sm120_bf16x2_eligible:
+                logger.info_once("Enabled SM120 stacked BF16x2 router GEMM (M>16).")
+            else:
+                logger.info_once("Enabled ROCm BF16x3 router GEMM.")
 
         # cuteDSL ll_bf16_gemm/ll_fp32w_gemm eligibility. Any dims supported, but
         # SM90+ required because:
@@ -352,10 +366,11 @@ class GateLinear(ReplicatedLinear):
             )
             return self._return(output)
 
-        # Tier 3: cuteDSL ll_fp32w_gemm (SM90+, bf16/fp32 in, fp32 out)
+        # Tier 3: cuteDSL ll_fp32w_gemm (SM90+/SM120, bf16/fp32 in, fp32 out)
+        ll_limit = 16 if self._sm120_bf16x2_weight is not None else 32
         if (
             self.allow_ll_fp32w_gemm
-            and x.shape[0] <= 32
+            and x.shape[0] <= ll_limit
             and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
@@ -364,6 +379,17 @@ class GateLinear(ReplicatedLinear):
 
             output = LL_FP32W_GEMM_KERNEL(x, self.weight)
             return self._return(output)
+
+        # Tier 3.5: SM120 stacked BF16x2 Tensor Core FP32-accurate router GEMM
+        # (M > 16: 8.3-8.6 us vs 20.0 us FP32 SIMT on Max-Q, maxdiff ~1.1e-5)
+        if (
+            self._sm120_bf16x2_weight is not None
+            and x.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+        ):
+            n = self.weight.shape[0]
+            y = torch.mm(x, self._sm120_bf16x2_weight, out_dtype=torch.float32)
+            return self._return(y[:, :n] + y[:, n:])
 
         # Tier 4: bf16x3 CuteDSL kernel for fp32 router weights. The arch comes
         # from __init__: a device query here breaks fullgraph torch.compile.
@@ -426,6 +452,15 @@ class _GateLinearMethod(UnquantizedLinearMethod):
         # nothing breaks today only because platform_supported() is False on
         # CPU.
         super().process_weights_after_loading(layer)
+        if getattr(layer, "_sm120_bf16x2_eligible", False):
+            w = layer.weight.data
+            w0 = w.to(torch.bfloat16)
+            w1 = (w - w0.float()).to(torch.bfloat16)
+            refill_derived(
+                layer,
+                "_sm120_bf16x2_weight",
+                torch.cat([w0, w1], dim=0).t().contiguous(),
+            )
         if not layer.allow_rocm_bf16x3_router_gemm:
             return
         try:
