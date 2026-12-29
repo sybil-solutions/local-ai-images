@@ -4,7 +4,7 @@ set -euo pipefail
 # pico-dgx-ds4-spark container entrypoint (4x NVIDIA DGX Spark, GB10 sm_121a, RoCEv2)
 #
 # Subcommands:
-#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e161
+#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e165
 #                                      defaults; on rank 0 also launches dsfront unless
 #                                      PICO_START_FRONT=0.
 #   rank  [extra dsgb10_rank args...]  Run dsgb10_rank only (all 4 ranks).
@@ -30,7 +30,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-pico-dgx-ds4-spark (climb1214-e161) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
+pico-dgx-ds4-spark (climb1214-e165) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
 
 Usage:
   docker run --gpus all --network host --ipc host --cap-add IPC_LOCK \
@@ -48,7 +48,7 @@ Modes:
   help    Show this message
 
 Tracks (PICO_TRACK):
-  lossless  Certified STACK-P2 (e161: L27 + B04-SOLO/TOP3 PCTree + B06v6-RAMP Copy; KL < 0.0100 on C1..C32, 32/32 PASS)
+  lossless  Certified W104_FINAL (e165: OEA_K0_ADAPT=64 + CERT_WIDE=64 + DRAFT_OEA_CAP=64 + PCTree + Copy; KL < 0.0100 on C1..C32, 32/32 PASS)
   exact     100% bit-exact (OEA off, FP32 reduce-scatter, full-129K KL = 0.00000 nats)
   kld80     Hot-set mass-weighted OEA_CAP=80 + BF16-RS (KL = 0.0656 nats; exact at C1)
   kld64     E133 40-layer convex OEA + Waves 52-62 kernels (KL = 0.0925 nats; exact at C1)
@@ -63,10 +63,12 @@ export_common_env() {
 
   case "${track}" in
     lossless)
-      # Certified STACK-P2 (pico-e161, Waves 66-92): L27 + B04-SOLO/TOP3 PCTree + B06v6-RAMP SAM Copy
-      # All 5 tiers full-129K KL < 0.0100 nats (0.0000 KLD delta vs L27), 32/32 C32 PASS, 6/6 lab PASS (67.1 t/s)
+      # Certified W104_FINAL (pico-e165, Waves 66-104): OEA_K0_ADAPT=64 + CERT_WIDE=64 + DRAFT1=2 + DRAFT_OEA_CAP=64
+      # + HEAD4_BATCH=2/C1=1 + COPY_SOLO_SELF=1 + calibrated WIDE_CONCAVE + B04-SOLO/TOP3 PCTree + B06v6-RAMP Copy
+      # All 5 tiers full-129K KL < 0.0100 nats (C1 0.00000 / C4 0.00747 / C8 0.00881 / C16 0.00924 / C32 0.00932),
+      # 32/32 C32 PASS, 6/6 lab PASS (65.7 t/s decode, 8,942 t/s 704.7K prefill)
       export DSGB10_CERT="${DSGB10_CERT:-1}"
-      export DSGB10_CERT_WIDE="${DSGB10_CERT_WIDE:-0}"
+      export DSGB10_CERT_WIDE="${DSGB10_CERT_WIDE:-64}"
       export DSGB10_AR_AE_BF16_MAXR="${DSGB10_AR_AE_BF16_MAXR:-0}"
       export DSGB10_DENSE_FP4="${DSGB10_DENSE_FP4:-0}"
       export DSGB10_SPARSE_KMAX="${DSGB10_SPARSE_KMAX:-2048}"
@@ -84,7 +86,7 @@ export_common_env() {
       export DSGB10_AR_AE_FP8_MAXR="${DSGB10_AR_AE_FP8_MAXR:-0}"
       export DSGB10_AG_ATTN_CTA="${DSGB10_AG_ATTN_CTA:-12}"
       export DSGB10_AR_BULK="${DSGB10_AR_BULK:-8,17}"
-      export DSGB10_WIDE_HEAD8="${DSGB10_WIDE_HEAD8:-2}"
+      export DSGB10_WIDE_HEAD8="${DSGB10_WIDE_HEAD8:-0}"
       export DSGB10_WIDE_HEAD8_MIN="${DSGB10_WIDE_HEAD8_MIN:-32}"
       export DSGB10_COPF_HEAD8="${DSGB10_COPF_HEAD8:-2}"
       export DSGB10_COPF_OEA_CAP="${DSGB10_COPF_OEA_CAP:-1}"
@@ -97,14 +99,15 @@ export_common_env() {
       export DSGB10_OEA_CAP_MASS="${DSGB10_OEA_CAP_MASS:-1}"
       export DSGB10_OEA_DROP_TAIL="${DSGB10_OEA_DROP_TAIL:-2}"
       export DSGB10_OEA_CAP_PROFILE="${DSGB10_OEA_CAP_PROFILE:-384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,384,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128}"
-      export DSGB10_OEA_CAP_TIERS="${DSGB10_OEA_CAP_TIERS:-120,128,108,128}"
+      export DSGB10_OEA_CAP_TIERS="${DSGB10_OEA_CAP_TIERS:-44,68,96,116}"
+      export DSGB10_OEA_K0_ADAPT="${DSGB10_OEA_K0_ADAPT:-64}"
       export DSGB10_WIDE_S="${DSGB10_WIDE_S:-2}"
       export DSGB10_WIDE16="${DSGB10_WIDE16:-1}"
       export DSGB10_WIDE_SOLO="${DSGB10_WIDE_SOLO:-4}"
       export DSGB10_HEAD_BN128="${DSGB10_HEAD_BN128:-2}"
       export DSGB10_HEAD_M64="${DSGB10_HEAD_M64:-0}"
-      export DSGB10_HEAD4_BATCH="${DSGB10_HEAD4_BATCH:-0}"
-      export DSGB10_HEAD4_C1="${DSGB10_HEAD4_C1:-0}"
+      export DSGB10_HEAD4_BATCH="${DSGB10_HEAD4_BATCH:-2}"
+      export DSGB10_HEAD4_C1="${DSGB10_HEAD4_C1:-1}"
       export DSGB10_FP8_M64="${DSGB10_FP8_M64:-245}"
       export DSGB10_FP8_M64_MIN="${DSGB10_FP8_M64_MIN:-65}"
       export DSGB10_FP8_SH13_M32="${DSGB10_FP8_SH13_M32:-128}"
@@ -159,7 +162,7 @@ export_common_env() {
       export DSGB10_PAUSE_GONE_MIN="${DSGB10_PAUSE_GONE_MIN:-4}"
       export DSGB10_GRAPH_BYTES="${DSGB10_GRAPH_BYTES:-1}"
       export DSGB10_DRAFT_WENTS="${DSGB10_DRAFT_WENTS:-32}"
-      export DSGB10_DRAFT1="${DSGB10_DRAFT1:-7}"
+      export DSGB10_DRAFT1="${DSGB10_DRAFT1:-2}"
       export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-7}"
       export DSGB10_DRAFT_S2="${DSGB10_DRAFT_S2:-7}"
       export DSGB10_DRAFT_HI="${DSGB10_DRAFT_HI:-7}"
@@ -175,8 +178,8 @@ export_common_env() {
       export DSGB10_BATCH_SURV_POW="${DSGB10_BATCH_SURV_POW:-0.45}"
       export DSGB10_SURV_POW_HI="${DSGB10_SURV_POW_HI:-0.35}"
       export DSGB10_DRAFT_DENSE_FP4="${DSGB10_DRAFT_DENSE_FP4:-0}"
-      export DSGB10_DRAFT_OEA_CAP="${DSGB10_DRAFT_OEA_CAP:-0}"
-      export DSGB10_DRAFT_OEA_HARD="${DSGB10_DRAFT_OEA_HARD:-0}"
+      export DSGB10_DRAFT_OEA_CAP="${DSGB10_DRAFT_OEA_CAP:-64}"
+      export DSGB10_DRAFT_OEA_HARD="${DSGB10_DRAFT_OEA_HARD:-1}"
       export DSGB10_MARKOV_GRP="${DSGB10_MARKOV_GRP:-16}"
       export DSGB10_MARKOV_FUSE_CF="${DSGB10_MARKOV_FUSE_CF:-1}"
       export DSGB10_COPY="${DSGB10_COPY:-1}"
@@ -184,7 +187,7 @@ export_common_env() {
       export DSGB10_COPY_SHARED_GRAM="${DSGB10_COPY_SHARED_GRAM:-3}"
       export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-5}"
       export DSGB10_COPY_SHARED_RELAX="${DSGB10_COPY_SHARED_RELAX:-2}"
-      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-0}"
+      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-1}"
       export DSGB10_COPY_GLOBAL="${DSGB10_COPY_GLOBAL:-1}"
       export DSGB10_COPY_ENTER="${DSGB10_COPY_ENTER:-4}"
       export DSGB10_COPY_N0="${DSGB10_COPY_N0:-32}"
@@ -224,7 +227,8 @@ export_common_env() {
       export DSGB10_NORM_EXACT="${DSGB10_NORM_EXACT:-1}"
       export DSGB10_WIDE_EXACT="${DSGB10_WIDE_EXACT:-0}"
       export DSGB10_EXACT_SOLO="${DSGB10_EXACT_SOLO:-0}"
-      export DSGB10_WIDE_CONCAVE="${DSGB10_WIDE_CONCAVE:-21.0,0.13,64,0.11,112,0.08}"
+      export DSGB10_WIDE_COST="${DSGB10_WIDE_COST:-21.0,2.50,49.0,1.25}"
+      export DSGB10_WIDE_CONCAVE="${DSGB10_WIDE_CONCAVE:-49.0,1.25,64,0.88,112,0.45}"
       ;;
     exact)
       # 100% bit-exact target (KL = 0.00000 nats on all tiers; OEA off, FP32 RS)
@@ -308,7 +312,7 @@ export_common_env() {
       export DSGB10_PAUSE_GONE_MIN="${DSGB10_PAUSE_GONE_MIN:-4}"
       export DSGB10_GRAPH_BYTES="${DSGB10_GRAPH_BYTES:-1}"
       export DSGB10_DRAFT_WENTS="${DSGB10_DRAFT_WENTS:-32}"
-      export DSGB10_DRAFT1="${DSGB10_DRAFT1:-7}"
+      export DSGB10_DRAFT1="${DSGB10_DRAFT1:-2}"
       export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-7}"
       export DSGB10_DRAFT_S2="${DSGB10_DRAFT_S2:-7}"
       export DSGB10_DRAFT_HI="${DSGB10_DRAFT_HI:-7}"
@@ -324,8 +328,8 @@ export_common_env() {
       export DSGB10_BATCH_SURV_POW="${DSGB10_BATCH_SURV_POW:-0.45}"
       export DSGB10_SURV_POW_HI="${DSGB10_SURV_POW_HI:-0.35}"
       export DSGB10_DRAFT_DENSE_FP4="${DSGB10_DRAFT_DENSE_FP4:-0}"
-      export DSGB10_DRAFT_OEA_CAP="${DSGB10_DRAFT_OEA_CAP:-0}"
-      export DSGB10_DRAFT_OEA_HARD="${DSGB10_DRAFT_OEA_HARD:-0}"
+      export DSGB10_DRAFT_OEA_CAP="${DSGB10_DRAFT_OEA_CAP:-64}"
+      export DSGB10_DRAFT_OEA_HARD="${DSGB10_DRAFT_OEA_HARD:-1}"
       export DSGB10_MARKOV_GRP="${DSGB10_MARKOV_GRP:-16}"
       export DSGB10_MARKOV_FUSE_CF="${DSGB10_MARKOV_FUSE_CF:-1}"
       export DSGB10_COPY="${DSGB10_COPY:-1}"
@@ -333,7 +337,7 @@ export_common_env() {
       export DSGB10_COPY_SHARED_GRAM="${DSGB10_COPY_SHARED_GRAM:-3}"
       export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-5}"
       export DSGB10_COPY_SHARED_RELAX="${DSGB10_COPY_SHARED_RELAX:-2}"
-      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-0}"
+      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-1}"
       export DSGB10_COPY_GLOBAL="${DSGB10_COPY_GLOBAL:-1}"
       export DSGB10_COPY_ENTER="${DSGB10_COPY_ENTER:-4}"
       export DSGB10_COPY_N0="${DSGB10_COPY_N0:-32}"
