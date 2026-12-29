@@ -1110,6 +1110,1026 @@ def install_engram_sort_threshold() -> bool:
     return True
 
 
+def _engram_disk_env_enabled() -> bool:
+    return (
+        os.environ.get("DSV41_ENGRAM_DISK", "0").strip() == "1"
+        or os.environ.get("VLLM_H200_ENGRAM_DISK", "0").strip() == "1"
+    )
+
+
+def _resolve_dsv41_model_dir(model_ref: str, revision: str | None = None, download_dir: str | None = None):
+    from pathlib import Path
+
+    p = Path(model_ref)
+    if p.is_dir() and (p / "model.safetensors.index.json").is_file():
+        return p
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap = Path(
+            snapshot_download(
+                model_ref,
+                revision=revision,
+                cache_dir=download_dir,
+                local_files_only=True,
+            )
+        )
+        if (snap / "model.safetensors.index.json").is_file():
+            return snap
+    except Exception:
+        pass
+    raise FileNotFoundError(
+        f"[H200_ENGRAM_DISK] Could not locate model.safetensors.index.json for model={model_ref!r}"
+    )
+
+
+def install_engram_disk_offload() -> bool:
+    """[100% BIT-EXACT LOSSLESS] Opt-in SSD / shared-mmap + GPU-cache Engram streaming for
+    DeepSeek-V4.1-Flash on vLLM 0.35.x.
+
+    Activated by EITHER:
+      - env var `DSV41_ENGRAM_DISK=1` (or `VLLM_H200_ENGRAM_DISK=1`), OR
+      - CLI `--engram-config '{"cpu_offload":true,"disk_offload":true}'`.
+
+    Key properties:
+      1. Skips loading the ~188.8 GiB Engram embedding tables into anonymous RAM at startup;
+         runs cleanly inside `--memory 64g` on 247 GiB hosts alongside other 4-GPU workloads.
+      2. Maps the read-only checkpoint safetensors via `mmap(MAP_SHARED, PROT_READ)` by default
+         (`DSV41_ENGRAM_MMAP=1`):
+           - Clean file-backed page cache is 100% reclaimable under container memory caps.
+           - Two separate 4-GPU containers on one 8-GPU host share ONE physical Linux page-cache
+             copy (~189 GiB shared + ~20 GiB anon per container = ~229 GiB total, fitting 2x
+             parallel TP4 replicas on a 512 GiB host with >280 GiB free, or even on a 247 GiB host).
+      3. Direct-mapped GPU row cache (`DSV41_ENGRAM_GPU_CACHE_ROWS=2000000` default, ~1.0 GiB/GPU
+         across 2 layers; set `0` to disable) + single-sync D2H + fused Triton FP8xE8M0->BF16
+         dequant/merge kernel, bit-verified on startup (`DSV41_ENGRAM_VERIFY=40`).
+      4. Full CUDA graph safe: `DiskEngramStager` stages rows into `engram.staged_rows[:n]` in
+         `DeepseekV41ModelState.prepare_inputs` before graph replay; `Engram.prepare_embeddings`
+         is a no-op inside captured graphs.
+    """
+    try:
+        import json
+        import mmap
+        import struct
+        import threading
+        import time
+        import warnings
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        import torch
+        from vllm.config import engram as _engram_cfg_mod
+    except Exception as exc:
+        print(f"[H200_ENGRAM_DISK] skipped import: {exc!r}", file=sys.stderr, flush=True)
+        return False
+
+    if getattr(_engram_cfg_mod, "_h200_engram_disk_patched", False):
+        return True
+
+    _state = {"active": _engram_disk_env_enabled(), "runtime_patched": False}
+    _timing_enabled = os.environ.get("DSV41_ENGRAM_TIMING", "0").strip() == "1"
+    _timing_acc: dict[str, list[float | int]] = {}
+    _verify_cfg = [
+        0,
+        int(os.environ.get("DSV41_ENGRAM_VERIFY", "40").strip() or "0"),
+        int(os.environ.get("DSV41_ENGRAM_VERIFY_EVERY", "0").strip() or "0"),
+    ]
+
+    def _tick(key: str, dt: float, n: int = 0) -> None:
+        entry = _timing_acc.setdefault(key, [0.0, 0, 0])
+        entry[0] += dt
+        entry[1] += 1
+        entry[2] += n
+
+    def _build_triton_kernels():
+        try:
+            import triton
+            import triton.language as tl
+        except Exception:
+            return None, None
+
+        @triton.jit
+        def _disk_engram_probe_kernel(
+            ids_ptr,
+            gtag_ptr,
+            rel_out_ptr,
+            owned_out_ptr,
+            slot_out_ptr,
+            hit_out_ptr,
+            miss_flag_ptr,
+            ids_stride_t,
+            ids_stride_h,
+            n_tokens,
+            n_hash_cols,
+            head_start,
+            vocab_start,
+            vocab_end,
+            cache_rows,
+            PART_H: tl.constexpr,
+            BLOCK_R: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+            total = n_tokens * PART_H
+            in_bounds = r < total
+            t = r // PART_H
+            h = r % PART_H
+            h_abs = head_start + h
+            valid_h = in_bounds & (h_abs < n_hash_cols)
+            row_id = tl.load(
+                ids_ptr + t * ids_stride_t + h_abs * ids_stride_h,
+                mask=valid_h,
+                other=-1,
+            ).to(tl.int64)
+            owned = valid_h & (row_id >= vocab_start) & (row_id < vocab_end)
+            rel = tl.where(owned, row_id - vocab_start, 0)
+            slot = rel % cache_rows
+            tag = tl.load(gtag_ptr + slot, mask=owned, other=-2).to(tl.int64)
+            hit = owned & (tag == rel)
+            miss = owned & (~hit)
+            tl.store(rel_out_ptr + r, rel, mask=in_bounds)
+            tl.store(owned_out_ptr + r, owned.to(tl.uint8), mask=in_bounds)
+            tl.store(slot_out_ptr + r, slot, mask=in_bounds)
+            tl.store(hit_out_ptr + r, hit.to(tl.uint8), mask=in_bounds)
+            if tl.sum(miss.to(tl.int32), axis=0) > 0:
+                tl.atomic_or(miss_flag_ptr, 1)
+
+        @triton.jit
+        def _disk_engram_finish_kernel(
+            slot_ptr,
+            owned_ptr,
+            src_ptr,
+            gw_ptr,
+            gs_ptr,
+            miss_w_ptr,
+            miss_s_ptr,
+            out_ptr,
+            total_rows,
+            DIM: tl.constexpr,
+            SB: tl.constexpr,
+            HAS_MISS: tl.constexpr,
+        ):
+            r = tl.program_id(0).to(tl.int64)
+            if r >= total_rows:
+                return
+            owned = tl.load(owned_ptr + r) != 0
+            cols = tl.arange(0, DIM)
+            out_row = out_ptr + r * DIM + cols
+            if not owned:
+                tl.store(out_row, tl.zeros((DIM,), dtype=tl.bfloat16))
+                return
+            src = tl.load(src_ptr + r) if HAS_MISS else -1
+            if HAS_MISS and src >= 0:
+                w_fp8 = tl.load(miss_w_ptr + src.to(tl.int64) * DIM + cols)
+                s_u8 = tl.load(miss_s_ptr + src.to(tl.int64) * SB + (cols // 32))
+            else:
+                slot = tl.load(slot_ptr + r).to(tl.int64)
+                w_fp8 = tl.load(gw_ptr + slot * DIM + cols)
+                s_u8 = tl.load(gs_ptr + slot * SB + (cols // 32))
+            val = w_fp8.to(tl.float32)
+            sc = (s_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+            tl.store(out_row, (val * sc).to(tl.bfloat16))
+
+        return _disk_engram_probe_kernel, _disk_engram_finish_kernel
+
+    _probe_kernel, _finish_kernel = _build_triton_kernels()
+
+    class DiskEngramTable:
+        def __init__(
+            self,
+            model_dir,
+            layer_id: int,
+            dim: int,
+            block_size: int,
+            row_start: int,
+            num_rows: int,
+            packed_fp4: bool = False,
+        ) -> None:
+            if packed_fp4:
+                raise NotImplementedError("[H200_ENGRAM_DISK] packed_fp4 Engram tables are not supported")
+            self.dim = dim
+            self.block_size = block_size
+            self.sb = dim // block_size
+            self.row_start = row_start
+            self.num_rows = num_rows
+            self.layer_id = layer_id
+
+            model_path = Path(model_dir)
+            weight_map = json.loads((model_path / "model.safetensors.index.json").read_text())["weight_map"]
+            self.use_mmap = os.environ.get("DSV41_ENGRAM_MMAP", "1").strip() == "1"
+            self.use_direct = (not self.use_mmap) and (
+                os.environ.get("DSV41_ENGRAM_DIRECT", "0").strip() == "1"
+            )
+            self.use_gpu_dequant = os.environ.get("DSV41_ENGRAM_GPU_DEQUANT", "1").strip() == "1"
+            self.gpu_cache_rows = int(os.environ.get("DSV41_ENGRAM_GPU_CACHE_ROWS", "2000000").strip() or "0")
+            self.mmap_split = int(os.environ.get("DSV41_ENGRAM_MMAP_SPLIT", "32").strip() or "1")
+            self.mmap_min_split = int(os.environ.get("DSV41_ENGRAM_MMAP_MIN_SPLIT", "256").strip() or "256")
+            self.willneed_max = int(os.environ.get("DSV41_ENGRAM_WILLNEED_MAX", "512").strip() or "0")
+            self.mmap_scales = self.use_mmap and (
+                os.environ.get("DSV41_ENGRAM_MMAP_SCALES", "1").strip() == "1"
+            )
+
+            self.files: list[tuple[int, int, int]] = []
+            for suffix, width, dtype in (("weight", dim, "F8_E4M3"), ("scale", self.sb, "F8_E8M0")):
+                cand_names = (
+                    f"layers.{layer_id}.engram.embed.{suffix}",
+                    f"model.layers.{layer_id}.engram.embed.{suffix}",
+                )
+                name = next((c for c in cand_names if c in weight_map), None)
+                if name is None:
+                    raise KeyError(f"[H200_ENGRAM_DISK] Missing {cand_names[0]} in weight_map")
+                path = model_path / weight_map[name]
+                with path.open("rb") as f:
+                    hdr_size = struct.unpack("<Q", f.read(8))[0]
+                    meta = json.loads(f.read(hdr_size))[name]
+                assert meta["dtype"] == dtype and meta["shape"][1] == width, (name, meta)
+                assert 0 <= row_start < row_start + num_rows <= meta["shape"][0], (
+                    name, row_start, num_rows, meta["shape"]
+                )
+                open_flags = os.O_RDONLY
+                if self.use_direct and suffix == "weight" and hasattr(os, "O_DIRECT"):
+                    try:
+                        fd = os.open(path, open_flags | os.O_DIRECT)
+                    except OSError:
+                        fd = os.open(path, open_flags)
+                else:
+                    fd = os.open(path, open_flags)
+                data_off = 8 + hdr_size + meta["data_offsets"][0] + row_start * width
+                self.files.append((fd, data_off, width))
+
+            self.smap = None
+            self.wmap = None
+            self.wtab = None
+            self.woff = 0
+            try:
+                s_fd, s_base, s_width = self.files[1]
+                if self.mmap_scales:
+                    s_page = (s_base // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+                    s_off = s_base - s_page
+                    s_len = s_off + self.num_rows * s_width
+                    self.smap = mmap.mmap(s_fd, s_len, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=s_page)
+                    if hasattr(mmap, "MADV_WILLNEED"):
+                        try:
+                            self.smap.madvise(mmap.MADV_WILLNEED)
+                        except OSError:
+                            pass
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        self.scales = torch.frombuffer(
+                            self.smap, dtype=torch.uint8, offset=s_off, count=self.num_rows * s_width
+                        ).view(self.num_rows, s_width)
+                else:
+                    self.scales = torch.empty((self.num_rows, s_width), dtype=torch.uint8, device="cpu")
+                    dst = memoryview(self.scales.numpy()).cast("B")
+                    offset = 0
+                    while offset < len(dst):
+                        got = os.preadv(s_fd, [dst[offset:]], s_base + offset)
+                        if not got:
+                            raise OSError("short Engram scale preload")
+                        offset += got
+
+                if self.use_mmap:
+                    w_fd, w_base, w_width = self.files[0]
+                    w_page = (w_base // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+                    self.woff = w_base - w_page
+                    w_flags = mmap.MAP_SHARED | (
+                        mmap.MAP_POPULATE
+                        if os.environ.get("DSV41_ENGRAM_MMAP_POPULATE", "0").strip() == "1"
+                        else 0
+                    )
+                    self.wmap = mmap.mmap(
+                        w_fd,
+                        self.woff + self.num_rows * w_width,
+                        flags=w_flags,
+                        prot=mmap.PROT_READ,
+                        offset=w_page,
+                    )
+                    if hasattr(mmap, "MADV_RANDOM"):
+                        try:
+                            self.wmap.madvise(mmap.MADV_RANDOM)
+                        except OSError:
+                            pass
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        self.wtab = torch.frombuffer(
+                            self.wmap,
+                            dtype=torch.uint8,
+                            offset=self.woff,
+                            count=self.num_rows * w_width,
+                        ).view(self.num_rows, w_width)
+            except BaseException:
+                if self.wmap is not None:
+                    self.wmap.close()
+                if self.smap is not None:
+                    self.smap.close()
+                for fd, _, _ in self.files:
+                    os.close(fd)
+                raise
+
+            self.pool = ThreadPoolExecutor(
+                max_workers=int(os.environ.get("DSV41_ENGRAM_DISK_THREADS", "32").strip() or "32")
+            )
+            self.local = threading.local()
+
+            # Eagerly allocate direct-mapped GPU cache BEFORE vLLM KV memory profiling so
+            # the profiler accounts for its exact VRAM footprint (~512 MiB/layer at 2M rows).
+            self.gtag: torch.Tensor | None = None
+            self.gw: torch.Tensor | None = None
+            self.gs: torch.Tensor | None = None
+            self._tag_dtype = torch.int32 if self.num_rows < (1 << 31) - 1 else torch.int64
+            if self.use_gpu_dequant and self.gpu_cache_rows > 0 and torch.cuda.is_available():
+                self._init_gpu_cache(torch.device("cuda", torch.cuda.current_device()))
+
+        def _init_gpu_cache(self, dev: torch.device) -> None:
+            if self.gtag is not None:
+                return
+            c = self.gpu_cache_rows
+            with torch.inference_mode(False):
+                self.gtag = torch.full((c,), -1, dtype=self._tag_dtype, device=dev)
+                self.gw = torch.zeros((c, self.dim), dtype=torch.uint8, device=dev)
+                self.gs = torch.zeros((c, self.sb), dtype=torch.uint8, device=dev)
+            vram_mib = (c * (self.dim + self.sb + (4 if self._tag_dtype == torch.int32 else 8))) / (1024**2)
+            print(
+                f"[H200_ENGRAM_DISK] layer={self.layer_id} GPU cache allocated: "
+                f"{c:,} rows ({vram_mib:.1f} MiB VRAM, tag={self._tag_dtype})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _take(self, unique: torch.Tensor) -> torch.Tensor:
+            split = self.mmap_split
+            if split <= 1 or len(unique) < self.mmap_min_split:
+                return torch.index_select(self.wtab, 0, unique)
+            with torch.inference_mode(False):
+                out = torch.empty((len(unique), self.wtab.shape[1]), dtype=torch.uint8)
+            step = (len(unique) + split - 1) // split
+            jobs = [
+                self.pool.submit(
+                    torch.index_select,
+                    self.wtab,
+                    0,
+                    unique[lo : lo + step],
+                    out=out[lo : lo + step],
+                )
+                for lo in range(0, len(unique), step)
+            ]
+            for job in jobs:
+                job.result()
+            return out
+
+        def _read_chunk(self, file_info, rows, lo: int, hi: int, dst) -> None:
+            fd, base, width = file_info
+            if not hasattr(self.local, "buf"):
+                self.local.buf = mmap.mmap(-1, 8192)
+            buf = memoryview(self.local.buf)
+            last_page, got = -1, 0
+            for i in range(lo, hi):
+                offset = base + rows[i] * width
+                page = (offset // 4096) * 4096
+                skip = offset - page
+                length = 8192 if skip + width > 4096 else 4096
+                if page != last_page or got < skip + width:
+                    got = os.preadv(fd, [buf[:length]], page)
+                    last_page = page
+                if got < skip + width:
+                    raise OSError(f"short Engram read at {offset}: {got} bytes")
+                dst[i * width : (i + 1) * width] = buf[skip : skip + width]
+
+        def gather_dequant(self, rel: torch.Tensor, owned: torch.Tensor) -> torch.Tensor:
+            assert rel.device.type == "cpu" and owned.device.type == "cpu"
+            if rel.numel() == 0:
+                return torch.empty((0, self.dim), dtype=torch.bfloat16, device="cpu")
+            unique, inverse = torch.unique(rel, sorted=True, return_inverse=True)
+            if self.wtab is not None:
+                w = self._take(unique)
+            else:
+                rows = unique.tolist()
+                fd_file = self.files[0]
+                w = torch.empty((len(rows), fd_file[2]), dtype=torch.uint8, device="cpu")
+                dst = memoryview(w.numpy()).cast("B")
+                chunk = max(16, (len(rows) + 31) // 32)
+                jobs = [
+                    self.pool.submit(self._read_chunk, fd_file, rows, lo, min(lo + chunk, len(rows)), dst)
+                    for lo in range(0, len(rows), chunk)
+                ]
+                for job in jobs:
+                    job.result()
+            s = torch.index_select(self.scales, 0, unique)
+            values = w.view(torch.float8_e4m3fn).float().view(-1, self.sb, 32)
+            scale = (s.to(torch.int32) << 23).view(torch.float32)
+            result = (values * scale[:, :, None]).reshape(-1, self.dim).bfloat16()[inverse]
+            result[~owned] = 0
+            return result
+
+        def gather_raw(self, rel: torch.Tensor):
+            t0 = time.perf_counter()
+            unique, inverse = torch.unique(rel, sorted=True, return_inverse=True)
+            if self.wtab is not None:
+                t1 = time.perf_counter()
+                w = self._take(unique)
+                t2 = time.perf_counter()
+                s = torch.index_select(self.scales, 0, unique)
+                if _timing_enabled:
+                    _tick("unique", t1 - t0, rel.numel())
+                    _tick("take", t2 - t1, len(unique))
+                    _tick("scales", time.perf_counter() - t2)
+                return w, s, inverse
+            rows = unique.tolist()
+            fd_file = self.files[0]
+            w = torch.empty((len(rows), fd_file[2]), dtype=torch.uint8, device="cpu")
+            dst = memoryview(w.numpy()).cast("B")
+            chunk = max(16, (len(rows) + 31) // 32)
+            jobs = [
+                self.pool.submit(self._read_chunk, fd_file, rows, lo, min(lo + chunk, len(rows)), dst)
+                for lo in range(0, len(rows), chunk)
+            ]
+            for job in jobs:
+                job.result()
+            return w, torch.index_select(self.scales, 0, unique), inverse
+
+        def _index(self, embedding, indices: torch.Tensor):
+            tokens, heads = indices.shape[0], embedding.part_n_hash_cols
+            ids = indices.detach().to(device="cpu", dtype=torch.int64)
+            local = ids[:, embedding.head_start : min(embedding.head_start + heads, embedding.n_hash_cols)]
+            if local.shape[1] < heads:
+                local = torch.cat(
+                    [local, torch.full((tokens, heads - local.shape[1]), -1, device="cpu", dtype=torch.int64)],
+                    dim=1,
+                )
+            rows = local.reshape(-1)
+            owned = (rows >= embedding.vocab_start_idx) & (rows < embedding.vocab_end_idx)
+            rel = torch.where(owned, rows - embedding.vocab_start_idx, torch.zeros_like(rows))
+            return tokens, heads, rel, owned
+
+        def read(self, embedding, indices: torch.Tensor):
+            t0 = time.perf_counter()
+            tokens, heads, rel, owned = self._index(embedding, indices)
+            if _timing_enabled:
+                _tick("index", time.perf_counter() - t0, tokens)
+            if rel.numel() == 0:
+                return tokens, heads, rel, owned, None
+            return tokens, heads, rel, owned, self.gather_raw(rel)
+
+        def cache_probe(self, embedding, indices_gpu: torch.Tensor, miss_flag_gpu: torch.Tensor):
+            dev = indices_gpu.device
+            if self.gtag is None:
+                self._init_gpu_cache(dev)
+            tokens, heads = indices_gpu.shape[0], embedding.part_n_hash_cols
+            total = tokens * heads
+            if _probe_kernel is not None and total > 0:
+                rel = torch.empty((total,), dtype=torch.int64, device=dev)
+                owned_u8 = torch.empty((total,), dtype=torch.uint8, device=dev)
+                slot = torch.empty((total,), dtype=torch.int64, device=dev)
+                hit_u8 = torch.empty((total,), dtype=torch.uint8, device=dev)
+                _probe_kernel[((total + 255) // 256,)](
+                    indices_gpu,
+                    self.gtag,
+                    rel,
+                    owned_u8,
+                    slot,
+                    hit_u8,
+                    miss_flag_gpu,
+                    indices_gpu.stride(0),
+                    indices_gpu.stride(1),
+                    tokens,
+                    embedding.n_hash_cols,
+                    embedding.head_start,
+                    embedding.vocab_start_idx,
+                    embedding.vocab_end_idx,
+                    self.gtag.shape[0],
+                    PART_H=heads,
+                    BLOCK_R=256,
+                )
+                return tokens, heads, rel, owned_u8, slot, hit_u8
+            ids = indices_gpu.detach().to(torch.int64)
+            local = ids[:, embedding.head_start : min(embedding.head_start + heads, embedding.n_hash_cols)]
+            if local.shape[1] < heads:
+                local = torch.cat(
+                    [local, torch.full((tokens, heads - local.shape[1]), -1, device=dev, dtype=torch.int64)],
+                    dim=1,
+                )
+            rows = local.reshape(-1)
+            owned = (rows >= embedding.vocab_start_idx) & (rows < embedding.vocab_end_idx)
+            rel = torch.where(owned, rows - embedding.vocab_start_idx, torch.zeros_like(rows))
+            slot = rel % self.gtag.shape[0]
+            hit = (self.gtag[slot].to(torch.int64) == rel) & owned
+            if (owned & ~hit).any():
+                miss_flag_gpu.fill_(1)
+            return tokens, heads, rel, owned.to(torch.uint8), slot, hit.to(torch.uint8)
+
+        def cache_read_misses(self, rel_cpu: torch.Tensor, owned_cpu: torch.Tensor, hit_cpu: torch.Tensor):
+            need = owned_cpu & ~hit_cpu
+            miss = rel_cpu[need]
+            if miss.numel() == 0:
+                return need, None
+            unique, inverse = torch.unique(miss, sorted=True, return_inverse=True)
+            if len(unique) <= self.willneed_max and self.wmap is not None:
+                width, ps = self.wtab.shape[1], mmap.PAGESIZE
+                for r in unique.tolist():
+                    lo = self.woff + r * width
+                    start = (lo // ps) * ps
+                    try:
+                        self.wmap.madvise(mmap.MADV_WILLNEED, start, lo + width - start)
+                    except OSError:
+                        break
+                w = torch.index_select(self.wtab, 0, unique)
+            else:
+                w = self._take(unique) if self.wtab is not None else self.gather_raw(unique)[0]
+            s = torch.index_select(self.scales, 0, unique)
+            c = self.gtag.shape[0]
+            if len(unique) <= 1:
+                keep = torch.arange(len(unique), dtype=torch.int64)
+            else:
+                slots = unique % c
+                order = torch.argsort(slots, stable=True)
+                ss = slots[order]
+                first = torch.ones_like(ss, dtype=torch.bool)
+                first[1:] = ss[1:] != ss[:-1]
+                keep = order[first]
+            src = torch.full(rel_cpu.shape, -1, dtype=torch.int32)
+            src[need] = inverse.to(torch.int32)
+            rows_ins = unique[keep]
+            ks_ins = (rows_ins % c).to(torch.int64)
+            w_ins = w[keep].contiguous()
+            s_ins = s[keep].contiguous()
+            return need, (
+                w.contiguous(),
+                s.contiguous(),
+                src,
+                rows_ins.to(self._tag_dtype).contiguous(),
+                ks_ins,
+                w_ins,
+                s_ins,
+                len(unique),
+            )
+
+        def cache_finish(self, probe, fetched, out: torch.Tensor) -> None:
+            tokens, heads, _rel, owned_u8, slot, _hit_u8 = probe
+            dev = out.device
+            total = tokens * heads
+            if total == 0:
+                return
+            if fetched is not None:
+                w_cpu, s_cpu, src_cpu, rows_ins_cpu, ks_ins_cpu, w_ins_cpu, s_ins_cpu, _nuniq = fetched
+                w = w_cpu.to(dev, non_blocking=True)
+                s = s_cpu.to(dev, non_blocking=True)
+                src = src_cpu.to(dev, non_blocking=True)
+                rows_ins = rows_ins_cpu.to(dev, non_blocking=True)
+                ks_ins = ks_ins_cpu.to(dev, non_blocking=True)
+                w_ins = w_ins_cpu.to(dev, non_blocking=True)
+                s_ins = s_ins_cpu.to(dev, non_blocking=True)
+                self.gtag[ks_ins] = rows_ins
+                self.gw[ks_ins] = w_ins
+                self.gs[ks_ins] = s_ins
+            else:
+                w = self.gw
+                s = self.gs
+                src = slot  # unused when HAS_MISS=False
+
+            if _finish_kernel is not None and out.is_contiguous():
+                _finish_kernel[(total,)](
+                    slot,
+                    owned_u8,
+                    src,
+                    self.gw.view(torch.float8_e4m3fn),
+                    self.gs,
+                    w.view(torch.float8_e4m3fn),
+                    s,
+                    out,
+                    total,
+                    DIM=self.dim,
+                    SB=self.sb,
+                    HAS_MISS=fetched is not None,
+                    num_warps=4,
+                )
+                return
+
+            w_all = self.gw[slot]
+            s_all = self.gs[slot]
+            if fetched is not None:
+                miss = (src >= 0)[:, None]
+                pick = src.clamp(min=0).to(torch.int64)
+                w_all = torch.where(miss, w[pick], w_all)
+                s_all = torch.where(miss, s[pick], s_all)
+            values = w_all.view(torch.float8_e4m3fn).float().view(-1, self.sb, 32)
+            scale = (s_all.to(torch.int32) << 23).view(torch.float32)
+            result = (values * scale[:, :, None]).reshape(-1, self.dim).bfloat16()
+            result = torch.where(owned_u8.bool()[:, None], result, torch.zeros((), dtype=result.dtype, device=dev))
+            out.copy_(result.view(tokens, heads, self.dim))
+
+        def dequant_into(self, staged, out: torch.Tensor) -> None:
+            tokens, heads, _rel, owned, raw = staged
+            if raw is None:
+                out.zero_()
+                return
+            dev = out.device
+            w, s, inverse = (t.to(dev, non_blocking=True) for t in raw)
+            values = w.view(torch.float8_e4m3fn).float().view(-1, self.sb, 32)
+            scale = (s.to(torch.int32) << 23).view(torch.float32)
+            result = (values * scale[:, :, None]).reshape(-1, self.dim).bfloat16()[inverse]
+            result[~owned.to(dev, non_blocking=True)] = 0
+            out.copy_(result.view(tokens, heads, self.dim))
+
+        def lookup(self, embedding, indices: torch.Tensor, out: torch.Tensor) -> None:
+            if not self.use_gpu_dequant:
+                tokens, heads, rel, owned = self._index(embedding, indices)
+                out.copy_(self.gather_dequant(rel, owned).view(tokens, heads, self.dim))
+                return
+            staged = self.read(embedding, indices)
+            self.dequant_into(staged, out)
+            _verify_disk_lookup(self, staged[2], staged[3], out)
+
+    def _verify_disk_lookup(table: DiskEngramTable, rel_cpu: torch.Tensor, owned_cpu: torch.Tensor, out: torch.Tensor) -> None:
+        _verify_cfg[0] += 1
+        k = _verify_cfg[0]
+        if not (k <= _verify_cfg[1] or (_verify_cfg[2] and k % _verify_cfg[2] == 0)):
+            return
+        ref = table.gather_dequant(rel_cpu, owned_cpu).view(out.shape)
+        same = torch.equal(ref.view(torch.int16), out.detach().cpu().view(torch.int16))
+        if k <= 4 or not same or k == _verify_cfg[1]:
+            print(
+                f"[H200_ENGRAM_DISK] verify layer={table.layer_id} lookup={k} tokens={out.shape[0]} bit_exact={same}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if not same:
+            raise RuntimeError(
+                f"[H200_ENGRAM_DISK] Bit-exact verification FAILED on layer={table.layer_id} lookup={k}"
+            )
+
+    class DiskEngramStager:
+        """Stages SSD/mmap Engram rows before FULL CUDA graph replay."""
+
+        def __init__(self, model) -> None:
+            from vllm.models.deepseek_v41.common.engram import NgramHashState
+
+            self.engrams = [
+                m for m in model.modules() if getattr(getattr(m, "embed_tokens", None), "disk_mode", False)
+            ]
+            self.hash_state = (
+                next((m for m in model.modules() if isinstance(m, NgramHashState)), None)
+                if self.engrams
+                else None
+            )
+            self.layer_pool: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(max_workers=max(1, len(self.engrams))) if self.engrams else None
+            )
+            self._miss_flags_gpu: torch.Tensor | None = None
+            self._miss_flags_cpu: torch.Tensor | None = None
+            self._hashes_pin: torch.Tensor | None = None
+            self._hits_pin: list[torch.Tensor] | None = None
+
+        def _ensure_pinned_bufs(self, n_tokens: int, hashes_gpu: torch.Tensor, probes) -> None:
+            nl = len(self.engrams)
+            if self._miss_flags_gpu is None:
+                with torch.inference_mode(False):
+                    self._miss_flags_gpu = torch.zeros((nl,), dtype=torch.int32, device=hashes_gpu.device)
+                    self._miss_flags_cpu = torch.zeros((nl,), dtype=torch.int32, pin_memory=True)
+            if self._hashes_pin is None or self._hashes_pin.shape[0] < n_tokens:
+                cap = max(n_tokens, 2048)
+                with torch.inference_mode(False):
+                    self._hashes_pin = torch.empty(
+                        (cap, hashes_gpu.shape[1], hashes_gpu.shape[2]),
+                        dtype=hashes_gpu.dtype,
+                        pin_memory=True,
+                    )
+                    self._hits_pin = [
+                        torch.empty((cap * e.embed_tokens.part_n_hash_cols,), dtype=torch.uint8, pin_memory=True)
+                        for e in self.engrams
+                    ]
+
+        def stage(self, input_batch, _model_inputs, window: torch.Tensor) -> None:
+            if self.hash_state is None or not self.hash_state.ensure_cache():
+                return
+            n = int(input_batch.num_tokens)
+            if n <= 0:
+                return
+            from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask
+
+            t0 = time.perf_counter()
+            ids = input_batch.input_ids[:n]
+            hashes_gpu = self.hash_state(
+                ids,
+                input_batch.positions[:n],
+                input_batch.query_start_loc[: input_batch.num_reqs + 1],
+                image_sentinel_mask(ids),
+                window,
+                image_sentinel_mask(window),
+            )
+            tables = [e.embed_tokens.disk for e in self.engrams]
+            if not tables[0].use_gpu_dequant:
+                hashes_cpu = hashes_gpu.cpu()
+                for engram in self.engrams:
+                    engram.embed_tokens.disk.lookup(
+                        engram.embed_tokens,
+                        hashes_cpu[:, engram.layer_hash_index],
+                        engram.staged_rows[:n],
+                    )
+                return
+
+            if tables[0].gpu_cache_rows > 0:
+                self._stage_cached(hashes_gpu, n, t0)
+                return
+
+            hashes_cpu = hashes_gpu.cpu()
+            t1 = time.perf_counter()
+            assert self.layer_pool is not None
+            jobs = [
+                self.layer_pool.submit(e.embed_tokens.disk.read, e.embed_tokens, hashes_cpu[:, e.layer_hash_index])
+                for e in self.engrams
+            ]
+            for engram, job in zip(self.engrams, jobs):
+                staged = job.result()
+                engram.embed_tokens.disk.dequant_into(staged, engram.staged_rows[:n])
+                if staged[4] is not None:
+                    _verify_disk_lookup(engram.embed_tokens.disk, staged[2], staged[3], engram.staged_rows[:n])
+            if _timing_enabled:
+                _tick("stage_total", time.perf_counter() - t0, n)
+                _tick("hash_sync", t1 - t0, n)
+
+        def _stage_cached(self, hashes_gpu: torch.Tensor, n: int, t0: float) -> None:
+            tables = [e.embed_tokens.disk for e in self.engrams]
+            self._ensure_pinned_bufs(n, hashes_gpu, None)
+            assert self._miss_flags_gpu is not None and self._miss_flags_cpu is not None
+            assert self._hashes_pin is not None and self._hits_pin is not None
+
+            # Launch all GPU cache probes BEFORE the single D2H sync!
+            self._miss_flags_gpu.zero_()
+            probes = [
+                t.cache_probe(e.embed_tokens, hashes_gpu[:, e.layer_hash_index], self._miss_flags_gpu[i : i + 1])
+                for i, (t, e) in enumerate(zip(tables, self.engrams))
+            ]
+            # Async DMA transfer of miss flags + hashes + hits in ONE stream sync.
+            self._miss_flags_cpu.copy_(self._miss_flags_gpu, non_blocking=True)
+            need_verify = (
+                _verify_cfg[0] < _verify_cfg[1]
+                or (_verify_cfg[2] > 0 and (_verify_cfg[0] + len(tables)) % _verify_cfg[2] < len(tables))
+            )
+            self._hashes_pin[:n].copy_(hashes_gpu, non_blocking=True)
+            for i, p in enumerate(probes):
+                total_r = p[0] * p[1]
+                self._hits_pin[i][:total_r].copy_(p[5], non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            t1 = time.perf_counter()
+
+            miss_flags = self._miss_flags_cpu.tolist()
+            any_miss = any(miss_flags)
+            if not any_miss and not need_verify:
+                # 100% GPU cache hit across all layers: zero CPU gather, zero H2D!
+                for t, e, p in zip(tables, self.engrams, probes):
+                    t.cache_finish(p, None, e.staged_rows[:n])
+                if _timing_enabled:
+                    _tick("stage_hit100", time.perf_counter() - t0, n)
+                    _tick("stage_total", time.perf_counter() - t0, n)
+                    self._maybe_log_timing()
+                return
+
+            hashes_cpu = self._hashes_pin[:n]
+            assert self.layer_pool is not None
+
+            def _fetch_layer(i: int, t: DiskEngramTable, e, has_miss: bool):
+                if not has_miss and not need_verify:
+                    return None, None, None
+                _, _, rel_cpu, owned_cpu = t._index(e.embed_tokens, hashes_cpu[:, e.layer_hash_index])
+                if not has_miss:
+                    return rel_cpu, owned_cpu, None
+                hit_bool = self._hits_pin[i][: rel_cpu.numel()].bool()
+                _, fetched = t.cache_read_misses(rel_cpu, owned_cpu, hit_bool)
+                return rel_cpu, owned_cpu, fetched
+
+            jobs = [
+                self.layer_pool.submit(_fetch_layer, i, t, e, bool(miss_flags[i]))
+                for i, (t, e) in enumerate(zip(tables, self.engrams))
+            ]
+            for t, e, p, job in zip(tables, self.engrams, probes, jobs):
+                rel_cpu, owned_cpu, fetched = job.result()
+                out = e.staged_rows[:n]
+                t.cache_finish(p, fetched, out)
+                if need_verify and rel_cpu is not None and owned_cpu is not None:
+                    _verify_disk_lookup(t, rel_cpu, owned_cpu, out)
+                if _timing_enabled and fetched is not None:
+                    _tick("miss_unique", 0.0, fetched[7])
+            if _timing_enabled:
+                _tick("hash_probe_sync", t1 - t0, n)
+                _tick("stage_total", time.perf_counter() - t0, n)
+                self._maybe_log_timing()
+
+        @staticmethod
+        def _maybe_log_timing() -> None:
+            if _timing_acc.get("stage_total", [0.0, 0, 0])[1] % 500 == 0:
+                msg = " ".join(
+                    f"{k}={1e3 * v[0] / max(1, v[1]):.3f}ms"
+                    + (f"/n{v[2] / max(1, v[1]):.1f}" if v[2] else "")
+                    for k, v in _timing_acc.items()
+                )
+                print(f"[H200_ENGRAM_DISK_TIMING] {msg}", file=sys.stderr, flush=True)
+                _timing_acc.clear()
+
+    def _install_runtime_hooks() -> None:
+        if _state["runtime_patched"]:
+            return
+        _state["runtime_patched"] = True
+
+        from vllm.config import get_current_vllm_config
+        from vllm.model_executor.model_loader import weight_utils as _wu
+        from vllm.models.deepseek_v41.common import engram as _eng
+        from vllm.models.deepseek_v41.nvidia import model_state as _ms
+
+        # 1. Skip reading the 188.8 GiB Engram checkpoint weights into host RAM during load.
+        if not getattr(_wu, "_h200_disk_skip_patched", False):
+            _orig_skip = _wu.should_skip_weight
+
+            def _disk_should_skip_weight(weight_name: str, local_expert_ids):
+                if _state["active"] and weight_name.endswith((".engram.embed.weight", ".engram.embed.scale")):
+                    return True
+                return _orig_skip(weight_name, local_expert_ids)
+
+            _wu.should_skip_weight = _disk_should_skip_weight
+            for _mod in list(sys.modules.values()):
+                if _mod is not None and getattr(_mod, "should_skip_weight", None) is _orig_skip:
+                    try:
+                        setattr(_mod, "should_skip_weight", _disk_should_skip_weight)
+                    except Exception:
+                        pass
+            _wu._h200_disk_skip_patched = True
+
+        # 2. Patch ParallelEngramEmbedding & Engram for disk_mode.
+        if not getattr(_eng, "_h200_disk_engram_patched", False):
+            _tls = threading.local()
+            _orig_create_emb = _eng.Engram._create_embedding
+            _orig_pe_init = _eng.ParallelEngramEmbedding.__init__
+            _orig_pe_alloc = _eng.ParallelEngramEmbedding._allocate_weights
+            _orig_pe_lookup = _eng.ParallelEngramEmbedding.lookup
+            _orig_init_staging = _eng.Engram._init_staging
+            _orig_prepare_emb = _eng.Engram.prepare_embeddings
+
+            def _patched_create_embedding(self, layout, layer_hash_index: int):
+                vcfg = get_current_vllm_config()
+                ecfg = vcfg.engram_config
+                disk_on = _state["active"] or bool(ecfg and getattr(ecfg, "disk_offload", False))
+                _tls.disk_ctx = (
+                    disk_on,
+                    vcfg.model_config.model_weights or vcfg.model_config.model,
+                    vcfg.model_config.revision,
+                    vcfg.load_config.download_dir,
+                    layout.layer_ids[layer_hash_index],
+                )
+                try:
+                    return _orig_create_emb(self, layout, layer_hash_index)
+                finally:
+                    _tls.disk_ctx = None
+
+            def _patched_pe_init(self, *args, **kwargs):
+                ctx = getattr(_tls, "disk_ctx", None)
+                disk_on = bool(ctx and ctx[0]) or _state["active"]
+                self.disk_mode = disk_on
+                if disk_on:
+                    kwargs["use_thp"] = False
+                    kwargs["dp_shared_memory"] = False
+                _orig_pe_init(self, *args, **kwargs)
+                if disk_on and not self.weight.is_meta:
+                    assert ctx is not None, "[H200_ENGRAM_DISK] missing layer context in ParallelEngramEmbedding"
+                    if self.dp_size > 1:
+                        raise ValueError("[H200_ENGRAM_DISK] disk offload requires Engram DP size 1")
+                    _, model_ref, rev, dl_dir, layer_id = ctx
+                    model_dir = _resolve_dsv41_model_dir(model_ref, rev, dl_dir)
+                    # Convert dummy placeholders from Parameters to non-persistent buffers so
+                    # AutoWeightsLoader expects zero skipped checkpoint parameters.
+                    w_buf = self.weight.detach()
+                    s_buf = self.weight_scale_inv.detach()
+                    del self._parameters["weight"]
+                    del self._parameters["weight_scale_inv"]
+                    self.register_buffer("weight", w_buf, persistent=False)
+                    self.register_buffer("weight_scale_inv", s_buf, persistent=False)
+                    self.disk = DiskEngramTable(
+                        model_dir,
+                        layer_id,
+                        self.dim,
+                        self.block_size,
+                        self.vocab_start_idx,
+                        self.part_num_embeddings,
+                        packed_fp4=self.packed_fp4,
+                    )
+                    print(
+                        f"[H200_ENGRAM_DISK] layer={layer_id} active: {self.part_num_embeddings:,} rows/rank "
+                        f"mmap={int(self.disk.use_mmap)} mmap_scales={int(self.disk.mmap_scales)} "
+                        f"gpu_dequant={int(self.disk.use_gpu_dequant)} gpu_cache={self.disk.gpu_cache_rows:,} "
+                        f"willneed_max={self.disk.willneed_max}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            def _patched_pe_alloc(self):
+                if getattr(self, "disk_mode", False):
+                    scale_dim = self.dim // self.block_size
+                    w_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+                    dev = "meta" if torch.get_default_device().type == "meta" else "cpu"
+                    return (
+                        torch.zeros((1, self.row_bytes), dtype=w_dtype, device=dev),
+                        torch.zeros((1, scale_dim), dtype=torch.uint8, device=dev),
+                    )
+                return _orig_pe_alloc(self)
+
+            def _patched_pe_lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False):
+                if getattr(self, "disk_mode", False):
+                    self.disk.lookup(self, indices, out)
+                    return
+                return _orig_pe_lookup(self, indices, out, background=background)
+
+            def _patched_init_staging(self, max_tokens: int, head_dim: int):
+                if getattr(self.embed_tokens, "disk_mode", False):
+                    self.staged_rows = torch.zeros(
+                        max_tokens * self.embed_tokens.dp_size,
+                        self.embed_tokens.part_n_hash_cols,
+                        head_dim,
+                        dtype=torch.bfloat16,
+                    )
+                    self._prefetch_stream = None
+                    self._prefetch_done = None
+                    return
+                return _orig_init_staging(self, max_tokens, head_dim)
+
+            def _patched_prepare_emb(self, hash_ids: torch.Tensor):
+                if getattr(self.embed_tokens, "disk_mode", False):
+                    return
+                return _orig_prepare_emb(self, hash_ids)
+
+            _eng.Engram._create_embedding = _patched_create_embedding
+            _eng.ParallelEngramEmbedding.__init__ = _patched_pe_init
+            _eng.ParallelEngramEmbedding._allocate_weights = _patched_pe_alloc
+            _eng.ParallelEngramEmbedding.lookup = _patched_pe_lookup
+            _eng.Engram._init_staging = _patched_init_staging
+            _eng.Engram.prepare_embeddings = _patched_prepare_emb
+            _eng._h200_disk_engram_patched = True
+
+        # 3. Patch DeepseekV41ModelState to stage SSD/mmap Engram rows before graph replay.
+        if not getattr(_ms, "_h200_disk_stager_patched", False):
+            _orig_ms_init = _ms.DeepseekV41ModelState.__init__
+            _orig_ms_prepare = _ms.DeepseekV41ModelState.prepare_inputs
+
+            def _patched_ms_init(self, vllm_config, model, encoder_cache, device):
+                _orig_ms_init(self, vllm_config, model, encoder_cache, device)
+                self.disk_stager = DiskEngramStager(model)
+
+            def _patched_ms_prepare(self, input_batch, req_states):
+                model_inputs = _orig_ms_prepare(self, input_batch, req_states)
+                stager = getattr(self, "disk_stager", None)
+                window = model_inputs.get("lookback_token_ids")
+                if stager is not None and stager.hash_state is not None and window is not None:
+                    stager.stage(input_batch, model_inputs, window)
+                return model_inputs
+
+            _ms.DeepseekV41ModelState.__init__ = _patched_ms_init
+            _ms.DeepseekV41ModelState.prepare_inputs = _patched_ms_prepare
+            _ms._h200_disk_stager_patched = True
+
+    # 0. Patch EngramConfig so both `--engram-config '{"disk_offload":true}'` and
+    #    `DSV41_ENGRAM_DISK=1` work cleanly on DeepseekV41ForCausalLM (and force use_thp=False
+    #    so existing CLI commands don't evict page cache or fail validation).
+    _orig_verify_model = _engram_cfg_mod.EngramConfig.verify_model_config
+    _orig_resolve_dp = _engram_cfg_mod.EngramConfig.resolve_dp_shared_memory
+
+    def _patched_verify_model_config(self, model_config) -> None:
+        disk_env = _engram_disk_env_enabled()
+        is_dsv41 = (
+            model_config is not None
+            and _engram_cfg_mod._NGRAM_LAYER_FIELDS.get(model_config.architecture) == "engram_layer_ids"
+            and model_config.architecture not in _engram_cfg_mod._FLASH_ENGRAM_ARCHITECTURES
+        )
+        if is_dsv41 and (self.disk_offload or disk_env):
+            _state["active"] = True
+            os.environ["DSV41_ENGRAM_DISK"] = "1"
+            self.use_thp = False
+            self.dp_shared_memory = False
+            saved_disk = self.disk_offload
+            self.disk_offload = False
+            try:
+                _orig_verify_model(self, model_config)
+            finally:
+                self.disk_offload = saved_disk
+            _install_runtime_hooks()
+            return
+        return _orig_verify_model(self, model_config)
+
+    def _patched_resolve_dp_shared_memory(self, parallel_config, model_config=None) -> None:
+        if self.disk_offload or _engram_disk_env_enabled():
+            self.dp_shared_memory = False
+            return
+        return _orig_resolve_dp(self, parallel_config, model_config)
+
+    _engram_cfg_mod.EngramConfig.verify_model_config = _patched_verify_model_config
+    _engram_cfg_mod.EngramConfig.resolve_dp_shared_memory = _patched_resolve_dp_shared_memory
+    _engram_cfg_mod._h200_engram_disk_patched = True
+
+    if _state["active"]:
+        _install_runtime_hooks()
+        print(
+            "[H200_ENGRAM_DISK] ACTIVE (SSD/shared-mmap + GPU-cache Engram streaming for DSv4.1)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return True
+
+
 def install_ampere_ar_on_sm90() -> bool:
     """Wave 6 [100% LOSSLESS]: Enable AmpereAllReduce (TwoShotAllReducePostCollapse /
     FinalizePostCollapse CuTe-DSL Lamport fused AR+mHC) on Hopper SM90 TP4 (stock
@@ -3977,6 +4997,8 @@ if os.environ.get("VLLM_H200_ENGRAM_NO_THP_ADVISE", "0").strip() == "1":
     install_engram_exact_mmap()
 if os.environ.get("VLLM_H200_ENGRAM_SORT_MIN_ROWS", "").strip():
     install_engram_sort_threshold()
+if _engram_disk_env_enabled() or any("disk_offload" in str(_a) for _a in sys.argv):
+    install_engram_disk_offload()
 if os.environ.get("VLLM_H200_AMPERE_AR", "0").strip() == "1":
     install_ampere_ar_on_sm90()
 if os.environ.get("VLLM_H200_TWOSHOT_AR", "0").strip() == "1":
