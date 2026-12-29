@@ -4,7 +4,7 @@ set -euo pipefail
 # pico-dgx-ds4-spark container entrypoint (4x NVIDIA DGX Spark, GB10 sm_121a, RoCEv2)
 #
 # Subcommands:
-#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e154
+#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e161
 #                                      defaults; on rank 0 also launches dsfront unless
 #                                      PICO_START_FRONT=0.
 #   rank  [extra dsgb10_rank args...]  Run dsgb10_rank only (all 4 ranks).
@@ -30,7 +30,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-pico-dgx-ds4-spark (climb1214-e154) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
+pico-dgx-ds4-spark (climb1214-e161) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
 
 Usage:
   docker run --gpus all --network host --ipc host --cap-add IPC_LOCK \
@@ -38,7 +38,7 @@ Usage:
     -v /path/to/fleet.conf:/etc/pico/fleet.conf:ro \
     -v /path/to/dsgb10:/data/dsgb10 \
     -v /path/to/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro \
-    -e PICO_RANK=0 -e PICO_TRACK=kld64 \
+    -e PICO_RANK=0 -e PICO_TRACK=lossless \
     ghcr.io/sybil-solutions/pico-dgx-ds4-spark@sha256:<digest> serve
 
 Modes:
@@ -48,7 +48,7 @@ Modes:
   help    Show this message
 
 Tracks (PICO_TRACK):
-  lossless  Certified STACK-P1 (e154: L27 + B06v3 SAM Copy + B04 PCTree; KL < 0.0100 on C1..C32, 32/32 PASS)
+  lossless  Certified STACK-P2 (e161: L27 + B04-SOLO/TOP3 PCTree + B06v6-RAMP Copy; KL < 0.0100 on C1..C32, 32/32 PASS)
   exact     100% bit-exact (OEA off, FP32 reduce-scatter, full-129K KL = 0.00000 nats)
   kld80     Hot-set mass-weighted OEA_CAP=80 + BF16-RS (KL = 0.0656 nats; exact at C1)
   kld64     E133 40-layer convex OEA + Waves 52-62 kernels (KL = 0.0925 nats; exact at C1)
@@ -63,8 +63,8 @@ export_common_env() {
 
   case "${track}" in
     lossless)
-      # Certified STACK-P1 (pico-e154, Waves 66-88): L27 + B06v3 SAM Copy + B04 Lean Depth-1 PCTree
-      # All 5 tiers full-129K KL < 0.0100 nats (0.0000 KLD delta vs L27), 32/32 C32 PASS (197.9 t/s), 6/6 lab PASS
+      # Certified STACK-P2 (pico-e161, Waves 66-92): L27 + B04-SOLO/TOP3 PCTree + B06v6-RAMP SAM Copy
+      # All 5 tiers full-129K KL < 0.0100 nats (0.0000 KLD delta vs L27), 32/32 C32 PASS, 6/6 lab PASS (67.1 t/s)
       export DSGB10_CERT="${DSGB10_CERT:-1}"
       export DSGB10_CERT_WIDE="${DSGB10_CERT_WIDE:-0}"
       export DSGB10_AR_AE_BF16_MAXR="${DSGB10_AR_AE_BF16_MAXR:-0}"
@@ -153,19 +153,19 @@ export_common_env() {
       export DSGB10_MIXED_MAX_P="${DSGB10_MIXED_MAX_P:-256}"
       export DSGB10_MIXED_COLD_MAX="${DSGB10_MIXED_COLD_MAX:-192}"
       export DSGB10_PAUSE_HOLD_MS="${DSGB10_PAUSE_HOLD_MS:-1000}"
-      export DSGB10_PAUSE_HOLD_HIGH_MS="${DSGB10_PAUSE_HOLD_HIGH_MS:-1600}"
+      export DSGB10_PAUSE_HOLD_HIGH_MS="${DSGB10_PAUSE_HOLD_HIGH_MS:-1300}"
       export DSGB10_PAUSE_HOLD_HIGH_N="${DSGB10_PAUSE_HOLD_HIGH_N:-10}"
       export DSGB10_PAUSE_HOLD_MIN_N="${DSGB10_PAUSE_HOLD_MIN_N:-6}"
       export DSGB10_PAUSE_GONE_MIN="${DSGB10_PAUSE_GONE_MIN:-4}"
       export DSGB10_GRAPH_BYTES="${DSGB10_GRAPH_BYTES:-1}"
       export DSGB10_DRAFT_WENTS="${DSGB10_DRAFT_WENTS:-32}"
       export DSGB10_DRAFT1="${DSGB10_DRAFT1:-7}"
-      export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-12}"
+      export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-7}"
       export DSGB10_DRAFT_S2="${DSGB10_DRAFT_S2:-7}"
       export DSGB10_DRAFT_HI="${DSGB10_DRAFT_HI:-7}"
       export DSGB10_DRAFT_HI_S="${DSGB10_DRAFT_HI_S:-12}"
       export DSGB10_DRAFT_MAXB="${DSGB10_DRAFT_MAXB:-7}"
-      export DSGB10_DRAFT_DYN="${DSGB10_DRAFT_DYN:-7}"
+      export DSGB10_DRAFT_DYN="${DSGB10_DRAFT_DYN:-0}"
       export DSGB10_DRAFT_CHAIN="${DSGB10_DRAFT_CHAIN:-0}"
       export DSGB10_DRAFT_CHAIN_SOLO="${DSGB10_DRAFT_CHAIN_SOLO:-0}"
       export DSGB10_DRAFT_CHAIN_KV="${DSGB10_DRAFT_CHAIN_KV:-1}"
@@ -193,11 +193,29 @@ export_common_env() {
       export DSGB10_COPY_MATCH="${DSGB10_COPY_MATCH:-3}"
       export DSGB10_COPY_SW="${DSGB10_COPY_SW:-1}"
       export DSGB10_COPY_DELTA="${DSGB10_COPY_DELTA:-1}"
-      export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-1}"
+      export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-0}"
+      export DSGB10_COPY_RESET_MAX_S="${DSGB10_COPY_RESET_MAX_S:-4}"
+      export DSGB10_COPY_SELF_ENTER="${DSGB10_COPY_SELF_ENTER:-4}"
+      export DSGB10_COPY_GLOBAL_ENTER="${DSGB10_COPY_GLOBAL_ENTER:-5}"
+      export DSGB10_COPY_GLOBAL_LOW_ENTER="${DSGB10_COPY_GLOBAL_LOW_ENTER:-6}"
+      export DSGB10_COPY_RESYNC="${DSGB10_COPY_RESYNC:-1}"
+      export DSGB10_COPY_RESYNC_MAX="${DSGB10_COPY_RESYNC_MAX:-16}"
+      export DSGB10_COPY_SHARED_MAX_R="${DSGB10_COPY_SHARED_MAX_R:-64}"
+      export DSGB10_COPY_SHARED_N0="${DSGB10_COPY_SHARED_N0:-15}"
       export DSGB10_COPY_BACKOFF="${DSGB10_COPY_BACKOFF:-0}"
       export DSGB10_COPY_LOG="${DSGB10_COPY_LOG:-1}"
       export DSGB10_PCTREE="${DSGB10_PCTREE:-1}"
       export DSGB10_PCTREE_D2="${DSGB10_PCTREE_D2:-0}"
+      export DSGB10_PCTREE_TOP3="${DSGB10_PCTREE_TOP3:-1}"
+      export DSGB10_PCTREE_TOP3_MIN_P="${DSGB10_PCTREE_TOP3_MIN_P:-0.15}"
+      export DSGB10_PCTREE_MAX_DROP_SV="${DSGB10_PCTREE_MAX_DROP_SV:-0.35}"
+      export DSGB10_PCTREE_SOLO="${DSGB10_PCTREE_SOLO:-1}"
+      export DSGB10_PCTREE_SOLO_MIN_P="${DSGB10_PCTREE_SOLO_MIN_P:-0.10}"
+      export DSGB10_PCTREE_SOLO_TOP3_MIN_P="${DSGB10_PCTREE_SOLO_TOP3_MIN_P:-0.12}"
+      export DSGB10_PCTREE_SOLO_SWAP="${DSGB10_PCTREE_SOLO_SWAP:-1.15}"
+      export DSGB10_PCTREE_SOLO_MAX_DROP="${DSGB10_PCTREE_SOLO_MAX_DROP:-0.35}"
+      export DSGB10_PCTREE_SOLO_FREE_MIN_R="${DSGB10_PCTREE_SOLO_FREE_MIN_R:-4}"
+      export DSGB10_PCTREE_SOLO_CROSS_MIN_P="${DSGB10_PCTREE_SOLO_CROSS_MIN_P:-0.22}"
       export DSGB10_PCTREE_MIN_P="${DSGB10_PCTREE_MIN_P:-0.10}"
       export DSGB10_PCTREE_MIN_S="${DSGB10_PCTREE_MIN_S:-4}"
       export DSGB10_PCTREE_FREE_ONLY="${DSGB10_PCTREE_FREE_ONLY:-1}"
@@ -284,19 +302,19 @@ export_common_env() {
       export DSGB10_MIXED_MAX_P="${DSGB10_MIXED_MAX_P:-256}"
       export DSGB10_MIXED_COLD_MAX="${DSGB10_MIXED_COLD_MAX:-192}"
       export DSGB10_PAUSE_HOLD_MS="${DSGB10_PAUSE_HOLD_MS:-1000}"
-      export DSGB10_PAUSE_HOLD_HIGH_MS="${DSGB10_PAUSE_HOLD_HIGH_MS:-1600}"
+      export DSGB10_PAUSE_HOLD_HIGH_MS="${DSGB10_PAUSE_HOLD_HIGH_MS:-1300}"
       export DSGB10_PAUSE_HOLD_HIGH_N="${DSGB10_PAUSE_HOLD_HIGH_N:-10}"
       export DSGB10_PAUSE_HOLD_MIN_N="${DSGB10_PAUSE_HOLD_MIN_N:-6}"
       export DSGB10_PAUSE_GONE_MIN="${DSGB10_PAUSE_GONE_MIN:-4}"
       export DSGB10_GRAPH_BYTES="${DSGB10_GRAPH_BYTES:-1}"
       export DSGB10_DRAFT_WENTS="${DSGB10_DRAFT_WENTS:-32}"
       export DSGB10_DRAFT1="${DSGB10_DRAFT1:-7}"
-      export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-12}"
+      export DSGB10_DRAFT_MAX="${DSGB10_DRAFT_MAX:-7}"
       export DSGB10_DRAFT_S2="${DSGB10_DRAFT_S2:-7}"
       export DSGB10_DRAFT_HI="${DSGB10_DRAFT_HI:-7}"
       export DSGB10_DRAFT_HI_S="${DSGB10_DRAFT_HI_S:-12}"
       export DSGB10_DRAFT_MAXB="${DSGB10_DRAFT_MAXB:-7}"
-      export DSGB10_DRAFT_DYN="${DSGB10_DRAFT_DYN:-7}"
+      export DSGB10_DRAFT_DYN="${DSGB10_DRAFT_DYN:-0}"
       export DSGB10_DRAFT_CHAIN="${DSGB10_DRAFT_CHAIN:-0}"
       export DSGB10_DRAFT_CHAIN_SOLO="${DSGB10_DRAFT_CHAIN_SOLO:-0}"
       export DSGB10_DRAFT_CHAIN_KV="${DSGB10_DRAFT_CHAIN_KV:-1}"
@@ -324,11 +342,29 @@ export_common_env() {
       export DSGB10_COPY_MATCH="${DSGB10_COPY_MATCH:-3}"
       export DSGB10_COPY_SW="${DSGB10_COPY_SW:-1}"
       export DSGB10_COPY_DELTA="${DSGB10_COPY_DELTA:-1}"
-      export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-1}"
+      export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-0}"
+      export DSGB10_COPY_RESET_MAX_S="${DSGB10_COPY_RESET_MAX_S:-4}"
+      export DSGB10_COPY_SELF_ENTER="${DSGB10_COPY_SELF_ENTER:-4}"
+      export DSGB10_COPY_GLOBAL_ENTER="${DSGB10_COPY_GLOBAL_ENTER:-5}"
+      export DSGB10_COPY_GLOBAL_LOW_ENTER="${DSGB10_COPY_GLOBAL_LOW_ENTER:-6}"
+      export DSGB10_COPY_RESYNC="${DSGB10_COPY_RESYNC:-1}"
+      export DSGB10_COPY_RESYNC_MAX="${DSGB10_COPY_RESYNC_MAX:-16}"
+      export DSGB10_COPY_SHARED_MAX_R="${DSGB10_COPY_SHARED_MAX_R:-64}"
+      export DSGB10_COPY_SHARED_N0="${DSGB10_COPY_SHARED_N0:-15}"
       export DSGB10_COPY_BACKOFF="${DSGB10_COPY_BACKOFF:-0}"
       export DSGB10_COPY_LOG="${DSGB10_COPY_LOG:-1}"
       export DSGB10_PCTREE="${DSGB10_PCTREE:-1}"
       export DSGB10_PCTREE_D2="${DSGB10_PCTREE_D2:-0}"
+      export DSGB10_PCTREE_TOP3="${DSGB10_PCTREE_TOP3:-1}"
+      export DSGB10_PCTREE_TOP3_MIN_P="${DSGB10_PCTREE_TOP3_MIN_P:-0.15}"
+      export DSGB10_PCTREE_MAX_DROP_SV="${DSGB10_PCTREE_MAX_DROP_SV:-0.35}"
+      export DSGB10_PCTREE_SOLO="${DSGB10_PCTREE_SOLO:-1}"
+      export DSGB10_PCTREE_SOLO_MIN_P="${DSGB10_PCTREE_SOLO_MIN_P:-0.10}"
+      export DSGB10_PCTREE_SOLO_TOP3_MIN_P="${DSGB10_PCTREE_SOLO_TOP3_MIN_P:-0.12}"
+      export DSGB10_PCTREE_SOLO_SWAP="${DSGB10_PCTREE_SOLO_SWAP:-1.15}"
+      export DSGB10_PCTREE_SOLO_MAX_DROP="${DSGB10_PCTREE_SOLO_MAX_DROP:-0.35}"
+      export DSGB10_PCTREE_SOLO_FREE_MIN_R="${DSGB10_PCTREE_SOLO_FREE_MIN_R:-4}"
+      export DSGB10_PCTREE_SOLO_CROSS_MIN_P="${DSGB10_PCTREE_SOLO_CROSS_MIN_P:-0.22}"
       export DSGB10_PCTREE_MIN_P="${DSGB10_PCTREE_MIN_P:-0.10}"
       export DSGB10_PCTREE_MIN_S="${DSGB10_PCTREE_MIN_S:-4}"
       export DSGB10_PCTREE_FREE_ONLY="${DSGB10_PCTREE_FREE_ONLY:-1}"
