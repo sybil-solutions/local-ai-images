@@ -18,6 +18,7 @@ libraries with no GPU devices and does not qualify model serving.
 
 | Image | Base | Why it exists |
 |---|---|---|
+| [`radiance-gfx1101`](radiance-gfx1101/) | `rocm/dev-ubuntu-24.04:7.2.1` (build) and `stilldeadcode/radiance:2.14.0` (runtime) by digest | Rebuilds the RDNA3 IQ-R decode kernel for Qwen4-35B-A3B on the RX 7800 XT. |
 | `exl3xpu-trellis` | Intel vLLM XPU 0.26.0-b2 by digest | The trellis-serve vLLM XPU launcher with its shared core at a pinned source commit. Preserves the former trellis publisher's build and launch definition; distinct from standalone exl3xpu and the SGLang XPU variant. CPU import/parser smoke does not qualify hardware inference. |
 | `llm-scaler-vllm` | `intel/llm-scaler-vllm:0.26.0-b2` by digest | Intel's llm-scaler vLLM for Arc / Arc Pro (XPU), unchanged, with one entrypoint step: it links the passed render nodes under `/dev/dri/by-path` (oneCCL needs it even for one rank), so the image runs with only `--device /dev/dri/renderDNNN`. Used by the Arc Pro B70 Qwen3.6-35B-A3B GPTQ Int4 + MTP recipe. |
 | `gateway` | `python:3.12-slim` by digest | the plugin's one endpoint: OpenAI chat passes through, Anthropic Messages and OpenAI Responses are translated to the engine's chat completions, streaming and tool calls included; enforces the share key when one is set. `python3 gateway/test.py` runs its tests against a fake engine. |

@@ -1,0 +1,115 @@
+diff --git a/libr3d/r3d_selftest.cpp b/libr3d/r3d_selftest.cpp
+index e59f371..1c11e11 100644
+--- a/libr3d/r3d_selftest.cpp
++++ b/libr3d/r3d_selftest.cpp
+@@ -14491,2 +14491,6 @@ static void check_moe_iqr_numerics() {
+     std::vector<MoeIqrShape> shapes = st_moe_iqr_base_shapes();
++    /* Qwen4 A3B: one token plus three proposals. The protected layers have
++     * 252 quantised experts and can drop routes to the separate bf16 row. */
++    shapes.push_back({ "Qwen4 gate/up", 3, 16, 128, 256, 8, 4, 1024, 1024, 2048, 2048, 2, false, 0 });
++    shapes.push_back({ "Qwen4 down", 3, 16, 128, 252, 8, 4, 2048, 2048, 512, 512, 1, true, 3 });
+     /* Gemma 4 26B-A4B: gate_up N 1536 K 2816 (token order), down N 2816 K 768 (sorted), one
+diff --git a/libr3d/r3dh_moe_gemm_iqr.hip b/libr3d/r3dh_moe_gemm_iqr.hip
+index 859d300..805d89c 100644
+--- a/libr3d/r3dh_moe_gemm_iqr.hip
++++ b/libr3d/r3dh_moe_gemm_iqr.hip
+@@ -22,8 +22,4 @@
+ // Two grids over x, and the weight's tile groups over y:
+-//   decode   inside r4d_moe.hip's decode band. x is (16-row tile of the sorted rows, run within
+-//            it), T slots in all since a tile of r rows holds at most r runs. The block's first
+-//            wave finds the run from the expert offsets in one round of loads and the others take
+-//            it from LDS, so a decode step issues no map. A wave takes a tile and a block four
+-//            tiles; under twenty routed rows four waves share a wide-K tile (gate_up), and through
+-//            the middle of the band a narrow-K wave (down) takes two tiles in turn.
++//   decode   one block per sorted row. Only the first row of each run in a 16-row tile
++//            computes the run. Two wave ballots locate the expert without a block barrier.
+ //   map      above it (a prefill chunk). x is an entry of the run map moe_blockmap_kernel builds in
+@@ -65 +60,0 @@ using namespace r3dh_iqr_dev;
+-using r3dh_moesort::wave_incl_scan_i32;
+@@ -270,3 +265,2 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
+     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
+-    __shared__ uint32_t s_sel[4];
+     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
+@@ -295,55 +289,22 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
+     } else {
+-        /* The (tile, run) grid. The block's first wave finds the run and the others take it from
+-         * LDS after one barrier: each of its lanes holds kMaxExpert / 32 consecutive experts'
+-         * offsets clamped to the tile's rows, so an expert's run meets the tile where its clamped
+-         * bounds differ and those bounds are the run's rows there. The runs are numbered in expert
+-         * order (a lane's own, then a running count over the lanes before it), and the lane holding
+-         * run `jrun` hands over its expert and bounds. Offsets past the last expert read the last
+-         * one's end: an empty run. */
+-        constexpr uint32_t NPT = kMaxExpert / kWave;
+-        static_assert(kMaxExpert % kWave == 0 && NPT <= 16, "a lane's experts in one mask");
+-        const uint32_t r0 = (blockIdx.x / kRows) * kRows, jrun = blockIdx.x % kRows;
+-        if (r0 >= T) return;
+-        const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
+-        if (wave == 0u) {
+-            uint32_t cv[NPT + 1];
+-#pragma unroll
+-            for (uint32_t k = 0; k <= NPT; ++k) {
+-                const uint32_t x = lane * NPT + k;
+-                const uint32_t o = (uint32_t)off[x < n_expert ? x : n_expert];
+-                cv[k] = o < r0 ? r0 : o > rN ? rN : o;
+-            }
+-            uint32_t pm = 0;
+-#pragma unroll
+-            for (uint32_t k = 0; k < NPT; ++k) pm |= (cv[k] < cv[k + 1] ? 1u : 0u) << k;
+-            const uint32_t cnt = (uint32_t)__builtin_popcount(pm);
+-            const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
+-            if (lane == kWave - 1) s_sel[3] = inc;
+-            const uint32_t before = inc - cnt;
+-            if (jrun >= before && jrun < before + cnt) {
+-                /* the lane's (jrun - before)-th run: a search of its mask by halves */
+-                uint32_t rem = jrun - before, pos = 0, bits = pm;
+-#pragma unroll
+-                for (uint32_t h = NPT / 2u; h; h >>= 1) {
+-                    const uint32_t c = (uint32_t)__builtin_popcount(bits & ((1u << h) - 1u));
+-                    const bool up = rem >= c;
+-                    rem -= up ? c : 0u;
+-                    pos += up ? h : 0u;
+-                    bits = up ? bits >> h : bits;
+-                }
+-                const uint32_t ex = lane * NPT + pos;
+-                const uint32_t oa = (uint32_t)off[ex], ob = (uint32_t)off[ex + 1];
+-                s_sel[0] = ex;
+-                s_sel[1] = oa > r0 ? oa : r0;
+-                s_sel[2] = ob < rN ? ob : rN;
+-            }
++        /* Find the first expert whose exclusive end exceeds this sorted row. Search
++         * groups of a wave first, then the offsets in the selected group. Empty experts
++         * share an end and are skipped by both ballots. */
++        static_assert(kWave == 32 && kMaxExpert <= kWave * kWave);
++        rs = blockIdx.x;
++        if (rs >= (uint32_t)off[n_expert]) {
++            zero_rows(rs, rs + 1);
++            return;
+         }
+-        lds_barrier();
+-        /* The tile's dropped slots, by one of its blocks. */
+-        const uint32_t live = (uint32_t)off[n_expert];
+-        if (jrun == 0 && live < rN) zero_rows(r0 > live ? r0 : live, rN);
+-        if (jrun >= s_sel[3]) return;
+-        e = s_sel[0];
+-        rs = s_sel[1];
+-        re = s_sel[2];
++        const uint32_t end = min((lane + 1) * kWave, n_expert);
++        const uint32_t group = __popc((uint32_t)__ballot((uint32_t)off[end] <= rs));
++        const uint32_t base = group * kWave;
++        const uint32_t i = min(base + lane, n_expert);
++        const uint32_t next = (uint32_t)off[min(i + 1, n_expert)];
++        const uint32_t owner = __popc((uint32_t)__ballot(next <= rs));
++        /* A run crossing a tile boundary resumes at the start of the next tile. */
++        if (rs % kRows && __shfl((uint32_t)off[i], owner) != rs) return;
++        e = base + owner;
++        re = min(__shfl(next, owner), rs - rs % kRows + kRows);
++        re = min(re, T);
+     }
+@@ -756,7 +717,4 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
+         g.map = nullptr;
+-        /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
+-         * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
+         g.gx = (uint32_t)T;
+         /* The band's one launch has a chained form; the run map's two launches stay plain. */
+-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
+         g.chain = r3dh_geti_or(a, "chain", 0) != 0;
