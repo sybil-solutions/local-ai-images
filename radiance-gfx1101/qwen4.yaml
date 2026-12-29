@@ -1,0 +1,45 @@
+server:
+  no-cors: true
+  host: 0.0.0.0
+  port: 8096
+
+memory:
+  gpu-headroom-mib: 896
+  host-mib: 14336
+  host-headroom-mib: 4096
+
+scheduler:
+  max-in-flight: 1
+  load-timeout: 900s
+
+models:
+  qwen4-35b-a3b:
+    reasoning-effort: none
+    model: /models/qwen4.rad
+    preload: true
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 131072
+    max-num-batched-tokens: 1536
+    kv-cache-dtype: i4r
+    mm-max-patches: 0
+
+    placement: expert_tiered
+    host-pool-mib: 6144
+    embedding-placement: ram
+    ngram-placement: disk
+    weights-disk-tier: true
+    copyless-residents: true
+    flex:
+      experts:
+        min-mib: 4096
+    checkpoint-slots: 16
+    checkpoint-draft-window: true
+    checkpoint-interval: 1536
+    prefix-cache-mib: 768
+    prefix-resume: nearest
+
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-depth0: off
+    draft-hybrid: on
