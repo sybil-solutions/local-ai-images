@@ -4,7 +4,7 @@ set -euo pipefail
 # pico-dgx-ds4-spark container entrypoint (4x NVIDIA DGX Spark, GB10 sm_121a, RoCEv2)
 #
 # Subcommands:
-#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e146
+#   serve [extra dsgb10_rank args...]  Run rank r (PICO_RANK=0..3) with validated climb1214-e154
 #                                      defaults; on rank 0 also launches dsfront unless
 #                                      PICO_START_FRONT=0.
 #   rank  [extra dsgb10_rank args...]  Run dsgb10_rank only (all 4 ranks).
@@ -30,7 +30,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-pico-dgx-ds4-spark (climb1214-e146) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
+pico-dgx-ds4-spark (climb1214-e154) — DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (GB10, sm_121a)
 
 Usage:
   docker run --gpus all --network host --ipc host --cap-add IPC_LOCK \
@@ -48,7 +48,7 @@ Modes:
   help    Show this message
 
 Tracks (PICO_TRACK):
-  lossless  Certified L27 (KL < 0.0100 nats on all 5 tiers C1..C32, 32/32 PASS, exact L0-19)
+  lossless  Certified STACK-P1 (e154: L27 + B06v3 SAM Copy + B04 PCTree; KL < 0.0100 on C1..C32, 32/32 PASS)
   exact     100% bit-exact (OEA off, FP32 reduce-scatter, full-129K KL = 0.00000 nats)
   kld80     Hot-set mass-weighted OEA_CAP=80 + BF16-RS (KL = 0.0656 nats; exact at C1)
   kld64     E133 40-layer convex OEA + Waves 52-62 kernels (KL = 0.0925 nats; exact at C1)
@@ -63,8 +63,8 @@ export_common_env() {
 
   case "${track}" in
     lossless)
-      # Certified L27 (pico-e146, Waves 66-80): all 5 tiers full-129K KL < 0.0100 nats
-      # (C1 0.00000 / C4 0.00962 / C8 0.00999 / C16 0.00927 / C32 0.00901), 32/32 C32 PASS
+      # Certified STACK-P1 (pico-e154, Waves 66-88): L27 + B06v3 SAM Copy + B04 Lean Depth-1 PCTree
+      # All 5 tiers full-129K KL < 0.0100 nats (0.0000 KLD delta vs L27), 32/32 C32 PASS (197.9 t/s), 6/6 lab PASS
       export DSGB10_CERT="${DSGB10_CERT:-1}"
       export DSGB10_CERT_WIDE="${DSGB10_CERT_WIDE:-0}"
       export DSGB10_AR_AE_BF16_MAXR="${DSGB10_AR_AE_BF16_MAXR:-0}"
@@ -182,7 +182,10 @@ export_common_env() {
       export DSGB10_COPY="${DSGB10_COPY:-1}"
       export DSGB10_COPY_SHARED="${DSGB10_COPY_SHARED:-1}"
       export DSGB10_COPY_SHARED_GRAM="${DSGB10_COPY_SHARED_GRAM:-3}"
-      export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-6}"
+      export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-5}"
+      export DSGB10_COPY_SHARED_RELAX="${DSGB10_COPY_SHARED_RELAX:-2}"
+      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-0}"
+      export DSGB10_COPY_GLOBAL="${DSGB10_COPY_GLOBAL:-1}"
       export DSGB10_COPY_ENTER="${DSGB10_COPY_ENTER:-4}"
       export DSGB10_COPY_N0="${DSGB10_COPY_N0:-32}"
       export DSGB10_COPY_ROWS="${DSGB10_COPY_ROWS:-256}"
@@ -193,6 +196,13 @@ export_common_env() {
       export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-1}"
       export DSGB10_COPY_BACKOFF="${DSGB10_COPY_BACKOFF:-0}"
       export DSGB10_COPY_LOG="${DSGB10_COPY_LOG:-1}"
+      export DSGB10_PCTREE="${DSGB10_PCTREE:-1}"
+      export DSGB10_PCTREE_D2="${DSGB10_PCTREE_D2:-0}"
+      export DSGB10_PCTREE_MIN_P="${DSGB10_PCTREE_MIN_P:-0.10}"
+      export DSGB10_PCTREE_MIN_S="${DSGB10_PCTREE_MIN_S:-4}"
+      export DSGB10_PCTREE_FREE_ONLY="${DSGB10_PCTREE_FREE_ONLY:-1}"
+      export DSGB10_PCTREE_SWAP="${DSGB10_PCTREE_SWAP:-1.1}"
+      export DSGB10_PCTREE_LOG="${DSGB10_PCTREE_LOG:-1}"
       export DSGB10_NORM_EXACT="${DSGB10_NORM_EXACT:-1}"
       export DSGB10_WIDE_EXACT="${DSGB10_WIDE_EXACT:-0}"
       export DSGB10_EXACT_SOLO="${DSGB10_EXACT_SOLO:-0}"
@@ -303,7 +313,10 @@ export_common_env() {
       export DSGB10_COPY="${DSGB10_COPY:-1}"
       export DSGB10_COPY_SHARED="${DSGB10_COPY_SHARED:-1}"
       export DSGB10_COPY_SHARED_GRAM="${DSGB10_COPY_SHARED_GRAM:-3}"
-      export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-6}"
+      export DSGB10_COPY_SHARED_ENTER="${DSGB10_COPY_SHARED_ENTER:-5}"
+      export DSGB10_COPY_SHARED_RELAX="${DSGB10_COPY_SHARED_RELAX:-2}"
+      export DSGB10_COPY_SOLO_SELF="${DSGB10_COPY_SOLO_SELF:-0}"
+      export DSGB10_COPY_GLOBAL="${DSGB10_COPY_GLOBAL:-1}"
       export DSGB10_COPY_ENTER="${DSGB10_COPY_ENTER:-4}"
       export DSGB10_COPY_N0="${DSGB10_COPY_N0:-32}"
       export DSGB10_COPY_ROWS="${DSGB10_COPY_ROWS:-256}"
@@ -314,6 +327,13 @@ export_common_env() {
       export DSGB10_COPY_RESET="${DSGB10_COPY_RESET:-1}"
       export DSGB10_COPY_BACKOFF="${DSGB10_COPY_BACKOFF:-0}"
       export DSGB10_COPY_LOG="${DSGB10_COPY_LOG:-1}"
+      export DSGB10_PCTREE="${DSGB10_PCTREE:-1}"
+      export DSGB10_PCTREE_D2="${DSGB10_PCTREE_D2:-0}"
+      export DSGB10_PCTREE_MIN_P="${DSGB10_PCTREE_MIN_P:-0.10}"
+      export DSGB10_PCTREE_MIN_S="${DSGB10_PCTREE_MIN_S:-4}"
+      export DSGB10_PCTREE_FREE_ONLY="${DSGB10_PCTREE_FREE_ONLY:-1}"
+      export DSGB10_PCTREE_SWAP="${DSGB10_PCTREE_SWAP:-1.1}"
+      export DSGB10_PCTREE_LOG="${DSGB10_PCTREE_LOG:-1}"
       export DSGB10_NORM_EXACT="${DSGB10_NORM_EXACT:-1}"
       export DSGB10_WIDE_EXACT="${DSGB10_WIDE_EXACT:-0}"
       export DSGB10_EXACT_SOLO="${DSGB10_EXACT_SOLO:-0}"
