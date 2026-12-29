@@ -1110,11 +1110,80 @@ def install_engram_sort_threshold() -> bool:
     return True
 
 
+def _engram_disk_mode() -> str:
+    """Return '1' (force on), '0' (force off), or 'auto' (default)."""
+    raw = os.environ.get("DSV41_ENGRAM_DISK", "").strip().lower()
+    if not raw:
+        raw = os.environ.get("VLLM_H200_ENGRAM_DISK", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return "1"
+    if raw in ("0", "false", "no", "off"):
+        return "0"
+    return "auto"
+
+
 def _engram_disk_env_enabled() -> bool:
+    return _engram_disk_mode() == "1"
+
+
+def _read_effective_ram_gib() -> tuple[float | None, float | None, float | None, float | None]:
+    """Return (eff_total_gib, host_total_gib, host_avail_gib, cgroup_max_gib)."""
+    host_total: int | None = None
+    host_avail: int | None = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    host_total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    host_avail = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+
+    cg_max: int | None = None
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if val and val != "max":
+                n = int(val)
+                if 0 < n < (1 << 50):
+                    cg_max = n
+                    break
+        except (OSError, ValueError):
+            continue
+
+    eff = host_total
+    if cg_max is not None:
+        eff = cg_max if eff is None else min(eff, cg_max)
+
+    gib = float(1024**3)
     return (
-        os.environ.get("DSV41_ENGRAM_DISK", "0").strip() == "1"
-        or os.environ.get("VLLM_H200_ENGRAM_DISK", "0").strip() == "1"
+        (eff / gib) if eff is not None else None,
+        (host_total / gib) if host_total is not None else None,
+        (host_avail / gib) if host_avail is not None else None,
+        (cg_max / gib) if cg_max is not None else None,
     )
+
+
+def _should_auto_enable_engram_disk() -> tuple[bool, str]:
+    """Auto-enable shared-mmap/disk Engram when host/cgroup RAM cannot safely pin ~189 GiB THP."""
+    eff_gib, host_total_gib, host_avail_gib, cg_gib = _read_effective_ram_gib()
+    min_total = float(os.environ.get("DSV41_ENGRAM_AUTO_MIN_TOTAL_GIB", "400").strip() or "400")
+    min_avail = float(os.environ.get("DSV41_ENGRAM_AUTO_MIN_AVAIL_GIB", "340").strip() or "340")
+    if eff_gib is not None and host_total_gib is not None and host_avail_gib is not None:
+        detail = (
+            f"eff_ram={eff_gib:.1f}GiB host_total={host_total_gib:.1f}GiB "
+            f"host_avail={host_avail_gib:.1f}GiB"
+            + (f" cgroup_max={cg_gib:.1f}GiB" if cg_gib is not None else "")
+        )
+    else:
+        detail = f"eff_ram={eff_gib} host_total={host_total_gib} host_avail={host_avail_gib}"
+    if eff_gib is not None and eff_gib < min_total:
+        return True, f"{detail} < min_total={min_total:.0f}GiB"
+    if host_avail_gib is not None and host_avail_gib < min_avail:
+        return True, f"{detail} < min_avail={min_avail:.0f}GiB"
+    return False, detail
 
 
 def _resolve_dsv41_model_dir(model_ref: str, revision: str | None = None, download_dir: str | None = None):
@@ -1143,13 +1212,16 @@ def _resolve_dsv41_model_dir(model_ref: str, revision: str | None = None, downlo
     )
 
 
-def install_engram_disk_offload() -> bool:
-    """[100% BIT-EXACT LOSSLESS] Opt-in SSD / shared-mmap + GPU-cache Engram streaming for
-    DeepSeek-V4.1-Flash on vLLM 0.35.x.
+def install_engram_disk_offload(_engram_cfg_mod=None) -> bool:
+    """[100% BIT-EXACT LOSSLESS] Automatic RAM-aware / opt-in SSD + shared-mmap + GPU-cache
+    Engram streaming for DeepSeek-V4.1-Flash on vLLM 0.35.x.
 
-    Activated by EITHER:
-      - env var `DSV41_ENGRAM_DISK=1` (or `VLLM_H200_ENGRAM_DISK=1`), OR
-      - CLI `--engram-config '{"cpu_offload":true,"disk_offload":true}'`.
+    Modes (`DSV41_ENGRAM_DISK` or `VLLM_H200_ENGRAM_DISK`):
+      - `auto` (default when unset): auto-enables on DeepSeek-V4.1 when `cpu_offload=True` and
+        effective host/cgroup RAM < 400 GiB OR `MemAvailable` < 340 GiB; otherwise keeps pinned
+        RAM and locks child workers to `0` (no split-brain).
+      - `1` (or CLI `--engram-config '{"cpu_offload":true,"disk_offload":true}'`): force on.
+      - `0`: force off (100% inert).
 
     Key properties:
       1. Skips loading the ~188.8 GiB Engram embedding tables into anonymous RAM at startup;
@@ -1177,7 +1249,8 @@ def install_engram_disk_offload() -> bool:
         from concurrent.futures import ThreadPoolExecutor
         from pathlib import Path
         import torch
-        from vllm.config import engram as _engram_cfg_mod
+        if _engram_cfg_mod is None:
+            from vllm.config import engram as _engram_cfg_mod
     except Exception as exc:
         print(f"[H200_ENGRAM_DISK] skipped import: {exc!r}", file=sys.stderr, flush=True)
         return False
@@ -2082,30 +2155,53 @@ def install_engram_disk_offload() -> bool:
             _ms.DeepseekV41ModelState.prepare_inputs = _patched_ms_prepare
             _ms._h200_disk_stager_patched = True
 
-    # 0. Patch EngramConfig so both `--engram-config '{"disk_offload":true}'` and
-    #    `DSV41_ENGRAM_DISK=1` work cleanly on DeepseekV41ForCausalLM (and force use_thp=False
-    #    so existing CLI commands don't evict page cache or fail validation).
+    # 0. Patch EngramConfig so:
+    #    - `DSV41_ENGRAM_DISK=1` or `--engram-config '{"disk_offload":true}'` forces disk/mmap mode,
+    #    - `DSV41_ENGRAM_DISK=0` forces pinned RAM mode,
+    #    - `DSV41_ENGRAM_DISK=auto` (or unset) automatically enables disk/shared-mmap mode whenever
+    #      CPU offload is requested on DeepseekV41ForCausalLM and effective host/cgroup RAM < 400 GiB
+    #      or MemAvailable < 340 GiB (propagating DSV41_ENGRAM_DISK=1 to spawned TP workers).
     _orig_verify_model = _engram_cfg_mod.EngramConfig.verify_model_config
     _orig_resolve_dp = _engram_cfg_mod.EngramConfig.resolve_dp_shared_memory
 
     def _patched_verify_model_config(self, model_config) -> None:
-        disk_env = _engram_disk_env_enabled()
+        mode = _engram_disk_mode()
         is_dsv41 = (
             model_config is not None
             and _engram_cfg_mod._NGRAM_LAYER_FIELDS.get(model_config.architecture) == "engram_layer_ids"
             and model_config.architecture not in _engram_cfg_mod._FLASH_ENGRAM_ARCHITECTURES
         )
-        if is_dsv41 and (self.disk_offload or disk_env):
+        auto_on = False
+        auto_reason = ""
+        if is_dsv41 and mode == "auto" and not self.disk_offload and self.cpu_offload:
+            auto_on, auto_reason = _should_auto_enable_engram_disk()
+            if auto_on:
+                print(
+                    f"[H200_ENGRAM_DISK] AUTO-ENABLED ({auto_reason}; set DSV41_ENGRAM_DISK=0 to force RAM)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                os.environ["DSV41_ENGRAM_DISK"] = "0"
+                print(
+                    f"[H200_ENGRAM_DISK] auto: pinned RAM mode ({auto_reason}; set DSV41_ENGRAM_DISK=1 to force disk)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if is_dsv41 and (self.disk_offload or mode == "1" or auto_on):
             _state["active"] = True
             os.environ["DSV41_ENGRAM_DISK"] = "1"
+            self.cpu_offload = True
             self.use_thp = False
             self.dp_shared_memory = False
             saved_disk = self.disk_offload
             self.disk_offload = False
             try:
                 _orig_verify_model(self, model_config)
-            finally:
+            except Exception:
                 self.disk_offload = saved_disk
+                raise
+            self.disk_offload = True
             _install_runtime_hooks()
             return
         return _orig_verify_model(self, model_config)
@@ -2127,6 +2223,55 @@ def install_engram_disk_offload() -> bool:
             file=sys.stderr,
             flush=True,
         )
+    return True
+
+
+def _install_lazy_engram_disk_hook() -> bool:
+    """Zero-overhead lazy hook that attaches Engram auto-RAM detection only when vLLM is imported."""
+    target_mod = "vllm.config.engram"
+    if target_mod in sys.modules:
+        return install_engram_disk_offload(_engram_cfg_mod=sys.modules[target_mod])
+
+    import importlib.abc
+
+    class _EngramDiskLoaderWrapper(importlib.abc.Loader):
+        def __init__(self, orig_loader):
+            self._orig = orig_loader
+
+        def create_module(self, spec):
+            return self._orig.create_module(spec) if hasattr(self._orig, "create_module") else None
+
+        def exec_module(self, module):
+            self._orig.exec_module(module)
+            try:
+                install_engram_disk_offload(_engram_cfg_mod=module)
+            except Exception as exc:
+                print(f"[H200_ENGRAM_DISK] lazy attach error: {exc!r}", file=sys.stderr, flush=True)
+
+    class _EngramDiskMetaFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname != target_mod:
+                return None
+            try:
+                sys.meta_path.remove(self)
+            except ValueError:
+                return None
+            spec = None
+            for finder in list(sys.meta_path):
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None:
+                    break
+            if spec is None:
+                sys.meta_path.insert(0, self)
+                return None
+            if spec.loader is not None:
+                spec.loader = _EngramDiskLoaderWrapper(spec.loader)
+            return spec
+
+    sys.meta_path.insert(0, _EngramDiskMetaFinder())
     return True
 
 
@@ -4999,6 +5144,8 @@ if os.environ.get("VLLM_H200_ENGRAM_SORT_MIN_ROWS", "").strip():
     install_engram_sort_threshold()
 if _engram_disk_env_enabled() or any("disk_offload" in str(_a) for _a in sys.argv):
     install_engram_disk_offload()
+elif _engram_disk_mode() == "auto":
+    _install_lazy_engram_disk_hook()
 if os.environ.get("VLLM_H200_AMPERE_AR", "0").strip() == "1":
     install_ampere_ar_on_sm90()
 if os.environ.get("VLLM_H200_TWOSHOT_AR", "0").strip() == "1":
