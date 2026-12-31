@@ -1,0 +1,1729 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 434ac36f..5b245dfd 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -861,7 +861,7 @@ __global__ void __launch_bounds__(256) ds_stage_kernel(const long long* __restri
+ }
+ 
+ // one thread a slot (segs [k][3]: first row, rows, start): pick_merge's chain walk -> acc [k][3]
+-__global__ void __launch_bounds__(32) ds_accept_rows_kernel(const long long* __restrict__ picks, const long long* __restrict__ ids,
++__global__ void __launch_bounds__(64) ds_accept_rows_kernel(const long long* __restrict__ picks, const long long* __restrict__ ids,
+                                                            const long long* __restrict__ segs, int k, long long* __restrict__ acc) {
+     const int s = threadIdx.x;
+     if (s >= k) return;
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 221d990e..36f41519 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -534,3 +534,146 @@ template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
++
++// 0107: Single-CTA mass-weighted batch convex OEA-Cap router selection (100% bit-deterministic across TP ranks).
++// Reads precomputed logits a.lg[R, E] (written by gemv_kernel/narrow_kernel with select=0), accumulates exact
++// fixed-point normalized top-K routing mass per expert across the R rows (integer atomicAdd -> warp-order invariant),
++// keeps the top cap_u experts by (mass desc, expert_id asc), and re-selects constrained top-K + kit rounding + shared.
++extern "C" __global__ void __launch_bounds__(384) dsv41_rg_oea_cap(const dsv41_rg::Args a, int cap_u) {
++    using namespace dsv41_rg;
++    __shared__ unsigned int sh_mass[GE_MAX];
++    __shared__ unsigned char sh_keep[GE_MAX];
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;  // 0..11 (12 warps)
++    const int E = a.E, K = a.K, R = a.R;
++    for (int e = tid; e < E; e += 384) {
++        sh_mass[e] = 0u;
++        sh_keep[e] = 0;
++    }
++    __syncthreads();
++    // Pass 1: unconstrained top-K per row, exact fixed-point mass accumulation (Q23, safe up to R=511)
++    for (int r = warp; r < R; r += 12) {
++        const float* lg = a.lg + (size_t)r * E;
++        float s[EPL], ch[EPL];
++#pragma unroll
++        for (int i = 0; i < EPL; ++i) {
++            const int e = lane + 32 * i;
++            if (e < E) {
++                s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
++                ch[i] = __fadd_rn(s[i], a.bias[e]);
++            } else {
++                s[i] = 0.0f;
++                ch[i] = -INFINITY;
++            }
++        }
++        float sp[KMAX];
++        int ip[KMAX];
++        float total = 0.0f;
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= K) break;
++            float bv = -INFINITY;
++            int bi = 0x7fffffff;
++#pragma unroll
++            for (int i = 0; i < EPL; ++i)
++                if (ch[i] > bv) { bv = ch[i]; bi = lane + 32 * i; }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++            }
++            float mine = 0.0f;
++#pragma unroll
++            for (int i = 0; i < EPL; ++i)
++                if (lane + 32 * i == bi) { mine = s[i]; ch[i] = -INFINITY; }
++            sp[t] = __shfl_sync(0xffffffffu, mine, bi & 31);
++            ip[t] = bi;
++            total = __fadd_rn(total, sp[t]);
++        }
++        if (lane == 0) {
++            const float denom = __fadd_rn(total, a.eps);
++            const float inv = (denom > 0.0f) ? __fdiv_rn(8388608.0f, denom) : 0.0f;
++#pragma unroll
++            for (int t = 0; t < KMAX; ++t) {
++                if (t >= K) break;
++                const unsigned int q = __float2uint_rn(__fmul_rn(sp[t], inv));
++                atomicAdd(sh_mass + ip[t], q);
++            }
++        }
++    }
++    __syncthreads();
++    // Pass 2: exact deterministic top-cap_u experts by (mass desc, id asc)
++    const int eff_u = (cap_u < K) ? K : ((cap_u > E) ? E : cap_u);
++    for (int e = tid; e < E; e += 384) {
++        const unsigned int me = sh_mass[e];
++        int rank = 0;
++        for (int j = 0; j < E; ++j) {
++            const unsigned int mj = sh_mass[j];
++            if (mj > me || (mj == me && j < e)) ++rank;
++        }
++        sh_keep[e] = (rank < eff_u) ? 1 : 0;
++    }
++    __syncthreads();
++    // Pass 3: constrained top-K per row within sh_keep[e] == 1 + kit rounding + shared slot
++    for (int r = warp; r < R; r += 12) {
++        const float* lg = a.lg + (size_t)r * E;
++        float s[EPL], ch[EPL];
++#pragma unroll
++        for (int i = 0; i < EPL; ++i) {
++            const int e = lane + 32 * i;
++            if (e < E && sh_keep[e]) {
++                s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
++                ch[i] = __fadd_rn(s[i], a.bias[e]);
++            } else {
++                s[i] = 0.0f;
++                ch[i] = -INFINITY;
++            }
++        }
++        float sp[KMAX];
++        int ip[KMAX];
++        float total = 0.0f;
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= K) break;
++            float bv = -INFINITY;
++            int bi = 0x7fffffff;
++#pragma unroll
++            for (int i = 0; i < EPL; ++i)
++                if (ch[i] > bv) { bv = ch[i]; bi = lane + 32 * i; }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++            }
++            float mine = 0.0f;
++#pragma unroll
++            for (int i = 0; i < EPL; ++i)
++                if (lane + 32 * i == bi) { mine = s[i]; ch[i] = -INFINITY; }
++            sp[t] = __shfl_sync(0xffffffffu, mine, bi & 31);
++            ip[t] = bi;
++            total = __fadd_rn(total, sp[t]);
++        }
++        if (lane == 0) {
++            int* pick = a.pick + (size_t)r * a.slots;
++            float* wts = a.wts + (size_t)r * a.slots;
++            float wv[KMAX];
++#pragma unroll
++            for (int t = 0; t < KMAX; ++t) {
++                wv[t] = (t < K) ? __fmul_rn(a.scale, __fdiv_rn(sp[t], __fadd_rn(total, a.eps))) : 0.0f;
++            }
++            if (a.prune.on) prune_row(a.prune, K, wv, ip);
++#pragma unroll
++            for (int t = 0; t < KMAX; ++t) {
++                if (t >= K) break;
++                float w = wv[t];
++                if (a.kit) w = __half2float(__float2half_rn(w));
++                pick[t] = ip[t];
++                wts[t] = w;
++            }
++            if (a.slots > K) { pick[K] = E; wts[K] = 1.0f; }
++        }
++    }
++}
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 64dd2b37..39124f15 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -142,8 +142,8 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     if (h.core.cfg.piece_runs and h.core.backend.vtable.pieces != null) {
+         // bounded calls for the round's pieces; a failed batch drops each affected job once
+-        var list: [16]lanes.backend.Backend.Piece = undefined;
+-        var jobs: [16]*Job = undefined;
++        var list: [32]lanes.backend.Backend.Piece = undefined;
++        var jobs: [32]*Job = undefined;
+         var at: usize = 0;
+         while (at < h.pieces.items.len) {
+             var n: usize = 0;
+diff --git a/zig/src/core/lanes/pieces.zig b/zig/src/core/lanes/pieces.zig
+index 126c1b9b..4b14bee0 100644
+--- a/zig/src/core/lanes/pieces.zig
++++ b/zig/src/core/lanes/pieces.zig
+@@ -124,7 +124,11 @@ fn joined(e: *Engine, s: *Stream) !void {
+     const d = try open.firstDepth(e, s, .head);
+     try e.backend.draftIn(e.arena.allocator(), &.{.{ .stream = s, .follow = &.{}, .first = .{ .value = last }, .rows = null, .start = s.cache_len, .position = position, .depth = d }});
+     s.dropHeld(e.gpa);
+-    s.next = .{ .count = if (e.backend.proposals()) s.proposal_depth orelse d else d };
++    const depth_held = if (e.backend.proposals()) s.proposal_depth orelse d else d;
++    s.next = .{ .count = depth_held };
++    if (depth_held > 0) if (e.backend.vtable.tree) |tree| if (try tree(e.backend.ptr, s, e.gpa)) |held| {
++        s.next = held;
++    };
+     try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(s.id)), f("depth", int(d)), f("position", int(position)), f("follow", .{ .u32s = &.{last} }), f("rows", .null) });
+     try trail.resolve(e);
+     try e.live.append(e.gpa, s);
+@@ -134,7 +138,11 @@ fn joined(e: *Engine, s: *Stream) !void {
+ fn joinedDrafted(e: *Engine, r: be.DraftRequest) !void {
+     const s = r.stream;
+     s.dropHeld(e.gpa);
+-    s.next = .{ .count = r.heldDepth(e.backend) };
++    const depth_held = r.heldDepth(e.backend);
++    s.next = .{ .count = depth_held };
++    if (depth_held > 0) if (e.backend.vtable.tree) |tree| if (try tree(e.backend.ptr, s, e.gpa)) |held| {
++        s.next = held;
++    };
+     try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(s.id)), f("depth", int(r.depth)), f("position", int(r.position)), f("follow", .{ .u32s = &.{s.pending.?} }), f("rows", .null) });
+     try trail.resolve(e);
+     try e.live.append(e.gpa, s);
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..51473ad0 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -225,7 +225,7 @@ pub const Batch = struct {
+         pt.mark(.send);
+         // every slot's pages for its positions, the changed table rows up before the launches
+         const k = f.kv.?;
+-        var needs: [16]@import("pool_growth.zig").Need = undefined;
++        var needs: [64]@import("pool_growth.zig").Need = undefined;
+         for (mix, needs[0..mix.len]) |m, *need| {
+             need.* = .{ .slot = k.slots[m.slot], .end = m.start + m.rows };
+         }
+@@ -289,6 +289,7 @@ pub const Batch = struct {
+         };
+         pt.mark(.bookkeep);
+         if (b.g) |*g| {
++            try r.join(); // close any uncaptured side-stream fork before stream capture
+             const fp = b.fingerprint();
+             pt.mark(.fingerprint);
+             // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
+@@ -431,8 +432,8 @@ pub const Batch = struct {
+     pub const beginPrefill = batch_target.beginPrefill;
+ 
+     fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
+-        var msg: [2 + 3 * 16 + 64]i64 = undefined;
+-        if (mix.len > 16 or ids.len > 64) return error.BadWindow;
++        var msg: [2 + 3 * 64 + 128]i64 = undefined;
++        if (mix.len > 64 or ids.len > 128) return error.BadWindow;
+         msg[0] = slots_mod.op_rows;
+         msg[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
+         for (mix, 0..) |m, i| {
+@@ -460,10 +461,10 @@ pub const Batch = struct {
+             slots_mod.op_rows => {
+                 const k: usize = @intCast(msg[1] & 0xff);
+                 const more = (msg[1] >> 8) & 1 == 1;
+-                if (k == 0 or k > 16 or msg.len < 2 + 3 * k) return error.BadPlan;
+-                var mix: [16]rowtab.Seg = undefined;
++                if (k == 0 or k > 64 or msg.len < 2 + 3 * k) return error.BadPlan;
++                var mix: [64]rowtab.Seg = undefined;
+                 for (mix[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
+-                var ids: [64]u32 = undefined;
++                var ids: [128]u32 = undefined;
+                 const rest = msg[2 + 3 * k ..];
+                 if (rest.len > ids.len) return error.BadPlan;
+                 for (rest, ids[0..rest.len]) |t, *y| y.* = @intCast(t);
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+index a2fac0cc..10da3138 100644
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -10,8 +10,8 @@ const lp = @import("logprob_gpu.zig");
+ 
+ /// Target.window: the segments as one round (several forwards past the cap); each row's greedy or keyed choice.
+ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks) !void {
+-    if (segments.len == 0 or segments.len > 16) return error.Slots;
+-    var mix: [16]rowtab.Seg = undefined;
++    if (segments.len == 0 or segments.len > 64) return error.Slots;
++    var mix: [64]rowtab.Seg = undefined;
+     var masked: [gg.max_rows]gg.Row = undefined;
+     for (segments, mix[0..segments.len]) |sg, *m| {
+         if (sg.parents != null) return error.TreeWindow;
+@@ -24,10 +24,10 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         if (b.pend[sg.slot]) |p| if (sg.start != p.start + p.n) return error.NotAChain;
+         m.* = .{ .slot = sg.slot, .start = sg.start, .rows = @intCast(sg.tokens.len) };
+     }
+-    var ranges: [16][2]usize = undefined;
++    var ranges: [64][2]usize = undefined;
+     const nf = try rowtab.pack(mix[0..segments.len], b.cap, &ranges);
+-    var ids: [64]u32 = undefined;
+-    var picks: [64]u32 = undefined;
++    var ids: [128]u32 = undefined;
++    var picks: [128]u32 = undefined;
+     for (ranges[0..nf], 0..) |rg, j| {
+         var n: usize = 0;
+         for (segments[rg[0]..rg[1]]) |sg| {
+@@ -43,12 +43,12 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         for (segments[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
+         if (greedy_rows) try b.f.greedy(picks[0..n]);
+         // TF_DSV41_SAMP_BATCH: batch keyed segments (either candidates/nucleus or GPU full-vocab Gumbel-Max)
+-        var many: [16]samp.Seg = undefined;
++        var many: [64]samp.Seg = undefined;
+         var nm: usize = 0;
+-        var gmany: [16]samp.Seg = undefined;
++        var gmany: [64]samp.Seg = undefined;
+         var ngm: usize = 0;
+-        var batched: [16]bool = @splat(false);
+-        var gbatched: [16]bool = @splat(false);
++        var batched: [64]bool = @splat(false);
++        var gbatched: [64]bool = @splat(false);
+         if (sampler) |x| if (x.batch) {
+             var a: usize = 0;
+             for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..005f0937 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -53,10 +53,10 @@ pub const Options = struct {
+     rope_rows: i64 = 6144,
+     /// rows the routed experts' scratch holds: the backbone's and a DSpark block's
+     expert_rows: i64 = 1024,
+-    dspark_rows: i64 = 64,
++    dspark_rows: i64 = 128,
+     /// TF_DSV41_BRANCHES: the attention sublayer's indexer / compressor chains tagged for the side stream
+     branches: bool = false,
+-    branch_rows: i64 = 64,
++    branch_rows: i64 = 128,
+     /// TF_DSV41_MHC_DEFER (with `r1`): its coefficient launch on the deferred stream, joined by the next mHC call
+     mhc_defer: bool = false,
+     /// TF_DSV41_MHC_DEFER_AT=exchange: deferred launches held to the next exchange; _ROWS: only up to that many rows
+@@ -94,6 +94,12 @@ pub const Options = struct {
+     /// TF_DSV41_DS_EXPERT_TOPP / _MODE (proposal-only, 100% unbiased): selective DSpark MoE top-p pruning (default off)
+     ds_expert_topp: ?f64 = null,
+     ds_expert_topp_mode: u8 = 1,
++    /// TF_DSV41_OEA_CAP_PROFILE / _MIN_T / _MAX_T: batch convex per-layer OEA-Cap (off at n < oea_min_t so C1 is untouched)
++    oea_profile: [64]u16 = @splat(0),
++    oea_len: u8 = 0,
++    oea_min_t: i64 = 16,
++    oea_max_t: i64 = 64,
++    oea_prune: bool = false,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+@@ -156,6 +162,12 @@ pub const Options = struct {
+         };
+         return if (v > 0) v else o.l2pf_budget;
+     }
++
++    pub fn oeaCap(o: Options, L: u32, n: i64) i64 {
++        if (o.oea_len == 0 or n < o.oea_min_t or n > o.oea_max_t) return 0;
++        const idx: usize = if (L < o.oea_len) L else o.oea_len - 1;
++        return @intCast(o.oea_profile[idx]);
++    }
+ };
+ 
+ /// The paged pool as a window's calls see it: comp rows, index keys, page table and split table (TF_DSV41_KV_SPLIT).
+@@ -756,7 +768,7 @@ pub fn emit(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Optio
+ pub fn initWindow(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Options, layers: []const u32, n: i64, start: i64) !Emitter {
+     try cfg.validate();
+     if (o.world == 0 or o.world > 8 or (o.world != 3 and (cfg.heads % o.world != 0 or cfg.o_groups % o.world != 0)) or
+-        n < 1 or n > 64 or start < 0 or o.limit < n or start > o.limit - n or
++        n < 1 or n > 128 or start < 0 or o.limit < n or start > o.limit - n or
+         o.rope_rows < n or start > o.rope_rows - n) return error.InvalidBlock;
+     _ = partition.outputGroups(cfg.o_groups, o.rank, o.world) catch return error.InvalidBlock;
+     try @import("block_admission.zig").options(cfg, o, layers, n);
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 616086c6..df722968 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -137,7 +137,7 @@ pub fn rms(e: *Emitter, x: Arg, w: Arg, out: Arg, k: i64) !void {
+ 
+ /// Only the 512-wide KV producer belongs to this fusion; other RMS norms keep their calls.
+ pub fn kvNormStoreOn(e: *const Emitter) bool {
+-    return e.o.kv_norm_store and e.cfg.head_dim == 512 and e.n >= 1 and e.n <= 64;
++    return e.o.kv_norm_store and e.cfg.head_dim == 512 and e.n >= 1 and e.n <= 128;
+ }
+ 
+ pub fn normStore(e: *Emitter, x: Arg, w: Arg, v: Arg, s: Arg, p: Arg, sl: Arg, ring: i64, rows: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index dbf495c1..934851ac 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -178,8 +178,9 @@ pub fn moe(e: *E, L: u32) !void {
+     if (e.o.format == .release_fp8) // the release's MXFP4 / FP8 experts; L.moe in fp32 for exchange_f32 (no r1)
+         return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", try e.buf("L.moe", .{}, .f32, &.{ n, D }));
+     const backbone = e.cfg.isBackbone(L);
+-    // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` it folds the prune too
+-    const fold = !backbone or e.o.expert_topp == null or e.o.r1;
++    const oea_u: i64 = if (backbone) e.o.oeaCap(L, n) else 0;
++    // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` or OEA-Cap it folds too
++    const fold = !backbone or e.o.expert_topp == null or e.o.r1 or oea_u > 0;
+     const ex = e.cfg.expertsOf(L);
+     const slots: i64 = ex.topk + 1;
+     const Et: i64 = ex.count + 1;
+@@ -195,8 +196,8 @@ pub fn moe(e: *E, L: u32) !void {
+     const members = try e.buf("{s}.members", .{sc}, .i32, &.{ P, n });
+     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
+     const rc = wide.routerCfg(n);
+-    // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
+-    const grouped = fold and rc[2] == 0 and Et <= 512;
++    // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512 (disabled when OEA-Cap runs)
++    const grouped = fold and rc[2] == 0 and Et <= 512 and oea_u == 0;
+     const scale: f64 = E.dec(e.cfg.routed_scale);
+     try e.ext("tf_dsv41_router_gemv_v2.route", &.{
+         x,                                                       try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ ex.count, D }),
+@@ -224,21 +225,34 @@ pub fn moe(e: *E, L: u32) !void {
+                 ds_anchor_stride = if (protect_anchor and e.ds_row_stride > 1) e.ds_row_stride else 0;
+             }
+         };
+-        const pa: []const Arg = if (backbone and e.o.expert_topp != null) &.{
++        const pa: []const Arg = if (backbone and (oea_u == 0 or e.o.oea_prune) and e.o.expert_topp != null) &.{
+             .{ .f = 0.0 }, .{ .f = e.o.expert_topp.? }, .{ .f = scale }, .{ .i = 3 }, .{ .i = 0 }, .{ .i = Et }, .{ .i = 0 },
+         } else if (ds_prune_on) &.{
+             .{ .f = 0.0 }, .{ .f = e.o.ds_expert_topp.? }, .{ .f = scale }, .{ .i = 2 }, .{ .i = 0 }, .{ .i = Et }, .{ .i = 0 },
+         } else &.{};
+         const last = &e.out.items[e.out.items.len - 1];
+-        const extra_n: usize = if (ds_anchor_stride > 0) 3 else 1;
++        const extra_n: usize = if (oea_u > 0) 4 else if (ds_anchor_stride > 0) 3 else 1;
+         const more = try e.a.alloc(calls.Named, last.args.len + extra_n);
+         @memcpy(more[0..last.args.len], last.args);
+         more[last.args.len] = .{ .arg = .{ .list = try e.a.dupe(Arg, pa) } };
+-        if (ds_anchor_stride > 0) {
++        if (oea_u > 0) {
++            more[last.args.len + 1] = .{ .arg = .{ .f = 0.0 } }; // eps (arg 21)
++            more[last.args.len + 2] = .{ .arg = .{ .i = 0 } }; // anchor_stride (arg 22)
++            more[last.args.len + 3] = .{ .arg = .{ .i = oea_u } }; // oea_cap (arg 23)
++        } else if (ds_anchor_stride > 0) {
+             more[last.args.len + 1] = .{ .arg = .{ .f = 0.0 } }; // eps (arg 21)
+             more[last.args.len + 2] = .{ .arg = .{ .i = ds_anchor_stride } }; // anchor_stride (arg 22)
+         }
+         last.args = more;
++    } else if (oea_u > 0) {
++        const last = &e.out.items[e.out.items.len - 1];
++        const more = try e.a.alloc(calls.Named, last.args.len + 4);
++        @memcpy(more[0..last.args.len], last.args);
++        more[last.args.len] = .{ .arg = .{ .list = &.{} } };
++        more[last.args.len + 1] = .{ .arg = .{ .f = 0.0 } };
++        more[last.args.len + 2] = .{ .arg = .{ .i = 0 } };
++        more[last.args.len + 3] = .{ .arg = .{ .i = oea_u } };
++        last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }}); // the twin's route always takes the prune list
+     if (!fold) {
+         try e.triton("_prune", .{ std.math.divCeil(i64, n, 16) catch unreachable, 1, 1 }, &.{
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d22..e747aa72 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -51,16 +51,17 @@ pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
+         const sp = [_]Span{ .{ .slot = 0, .start = 0, .n = rows - 17 }, .{ .slot = 1, .start = 0, .n = 17 } };
+         if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+     }
+-    // the counts' widest layout: 15 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
+-    if (rows > 16 * 17) {
+-        var sp: [16]Span = undefined;
+-        for (sp[0..15], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
+-        sp[15] = .{ .slot = 15, .start = 0, .n = rows - 15 * 17 };
+-        if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
++    // the counts' widest layout: up to 64 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
++    const max_segs: usize = @intCast(@min(64, @divFloor(rows, 17)));
++    if (max_segs >= 2 and rows > @as(i64, @intCast(max_segs)) * 17) {
++        var sp: [64]Span = undefined;
++        for (sp[0 .. max_segs - 1], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
++        sp[max_segs - 1] = .{ .slot = @intCast(max_segs - 1), .start = 0, .n = rows - @as(i64, @intCast(max_segs - 1)) * 17 };
++        if (emitMulti(a, cfg, w, o, enc, sp[0..max_segs], part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+     }
+     if (dec) |d| {
+-        var tails: [16]Span = undefined;
+-        const k: usize = @intCast(@min(16, @divFloor(rows, ced.keep)));
++        var tails: [64]Span = undefined;
++        const k: usize = @intCast(@min(64, @divFloor(rows, ced.keep)));
+         if (k >= 2) {
+             for (tails[0..k], 0..) |*t, i| t.* = .{ .slot = @intCast(i), .start = 0, .n = ced.keep };
+             if (emitMulti(a, cfg, w, o, d, tails[0..k], .decoder)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 8ba703c7..2de70cad 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -12,7 +12,7 @@ pub const cuda_rows: i64 = 16;
+ /// TF_DSV41_MHC_SPLIT_ROWS (32): split launches and the second streams buffer up to here.
+ pub const split_rows: i64 = 32;
+ /// attn_cuda.MAX_ROWS / dtopk.MAX_ROWS / rowtab's largest bucket: the widest decode window.
+-pub const max_rows: i64 = 64;
++pub const max_rows: i64 = 128;
+ 
+ pub const Mode = enum { boundary, site1, site2, final };
+ 
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 2a89b226..47bae2da 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -69,8 +69,8 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     if (ids.len < 2) return error.CalibPrompt;
+     // Provision up to 4 slots so sampled D[S,W] and V[S,R] cover S=1..4 even when plan.n < 4.
+     const n_calib: u32 = @max(plan.n, @min(m.slots, costs_mod.max_draft_slots));
+-    var slot_ids: [4][]const u32 = undefined;
+-    var lens: [4]usize = undefined;
++    var slot_ids: [8][]const u32 = undefined;
++    var lens: [8]usize = undefined;
+     for (0..n_calib) |i| {
+         slot_ids[i] = slotSlice(ids, i, n_calib);
+         lens[i] = slot_ids[i].len;
+@@ -82,7 +82,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     defer gt.sessions = store;
+     try prefillAll(tgt, gt, pass, slot_ids[0..n_calib], false);
+     // each slot's continuation, 1-row windows kept one by one (distinct sampled continuations when n_calib >= 2)
+-    var conts: [4][cm.max_rows]u32 = undefined;
++    var conts: [8][cm.max_rows]u32 = undefined;
+     for (0..n_calib) |i| {
+         const slot: u32 = @intCast(i);
+         const l = lens[i];
+@@ -102,7 +102,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     // the timed runs, in the plan's order; each between two marks on every rank
+     const samples = try gpa.alloc(i64, plan.runs.items.len);
+     defer gpa.free(samples);
+-    var toks: [4][cm.max_rows]u32 = undefined;
++    var toks: [8][cm.max_rows]u32 = undefined;
+     for (0..n_calib) |i| {
+         toks[i][0] = slot_ids[i][lens[i] - 1];
+         @memcpy(toks[i][1..rows], conts[i][0 .. rows - 1]);
+@@ -111,7 +111,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     if (shape.block > cm.max_rows) return error.CalibBlock;
+     var drafts: [cm.max_rows]u32 = undefined;
+     var conf: [cm.max_rows]f32 = undefined;
+-    var chosen: [4][cm.max_rows]u32 = undefined;
++    var chosen: [8][cm.max_rows]u32 = undefined;
+     for (plan.runs.items, samples) |run, *x| {
+         if (run.what == .draft) {
+             const p0: u64 = lens[0] - 1;
+@@ -122,8 +122,8 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+             x.* = @intCast((try f.calibMark()) - t0);
+             continue;
+         }
+-        var segs: [4]iface.Segment = undefined;
+-        var outs: [4][]u32 = undefined;
++        var segs: [8]iface.Segment = undefined;
++        var outs: [8][]u32 = undefined;
+         const draws: [cm.max_rows]u64 = @splat(0);
+         for (run.segments(), segs[0..run.nsegs], outs[0..run.nsegs]) |s, *sg, *o| {
+             if (s.slot >= n_calib) return error.CalibPlan;
+@@ -153,8 +153,8 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+         tgt,
+         gt,
+         slot_ids[0..n_calib],
+-        &toks,
+-        &lens,
++        toks[0..n_calib],
++        lens[0..n_calib],
+         n_calib,
+         shape.block,
+         @min(rows, @as(u32, @intCast(@min(rows_cap, cm.max_rows)))),
+@@ -210,8 +210,8 @@ fn measureSampledMatrices(
+     tgt: iface.Target,
+     gt: anytype,
+     slot_ids: []const []const u32,
+-    toks: *const [4][cm.max_rows]u32,
+-    lens: *const [4]usize,
++    toks: []const [cm.max_rows]u32,
++    lens: []const usize,
+     n_calib: u32,
+     block: u32,
+     max_r: u32,
+diff --git a/zig/src/families/deepseek_v41/calib_lanes.zig b/zig/src/families/deepseek_v41/calib_lanes.zig
+index 8fc51753..97793bce 100644
+--- a/zig/src/families/deepseek_v41/calib_lanes.zig
++++ b/zig/src/families/deepseek_v41/calib_lanes.zig
+@@ -102,7 +102,7 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
+     defer plan.deinit(gpa);
+     if (ids.len < 2) return error.CalibPrompt;
+     // a few prompt rows in slot 0, one in the others: a prefill reads the experts its rows route to, so it stays short
+-    var lens: [4]usize = undefined;
++    var lens: [8]usize = undefined;
+     for (lens[0..plan.n], 0..) |*l, i| {
+         l.* = if (i == 0) prefix_rows + 1 else 2;
+         if (l.* + rows + 2 > d.limit) return error.CalibContext;
+@@ -117,7 +117,7 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
+     const samples = try gpa.alloc(i64, plan.runs.items.len);
+     defer gpa.free(samples);
+     // each window's tokens are the text's own that follow the slot's prompt
+-    var toks: [4][cm.max_rows]u32 = undefined;
++    var toks: [8][cm.max_rows]u32 = undefined;
+     for (lens[0..plan.n], 0..) |l, i| {
+         for (toks[i][0..rows], 0..) |*t, j| t.* = ids[(l - 1 + j) % ids.len];
+     }
+@@ -125,7 +125,7 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
+     if (shape.block > cm.max_rows) return error.CalibBlock;
+     var drafts: [cm.max_rows]u32 = undefined;
+     var conf: [cm.max_rows]f32 = undefined;
+-    var chosen: [4][cm.max_rows]u32 = undefined;
++    var chosen: [8][cm.max_rows]u32 = undefined;
+     const began = ph.nowNs();
+     var timed: usize = 0;
+     var windows: usize = 0;
+@@ -162,8 +162,8 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
+             timed += 1;
+             continue;
+         }
+-        var segs: [4]iface.Segment = undefined;
+-        var outs: [4][]u32 = undefined;
++        var segs: [8]iface.Segment = undefined;
++        var outs: [8][]u32 = undefined;
+         const draws: [cm.max_rows]u64 = @splat(0);
+         for (run.segments(), segs[0..run.nsegs], outs[0..run.nsegs]) |s, *sg, *o| {
+             if (s.slot >= plan.n) return error.CalibPlan;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d6f0de84..f67e9673 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -24,6 +24,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+     for (f.narrow_extra) |fun| note(fun, 2 * 32, 0, 1);
++    if (f.oea_cap) |fun| note(fun, 384, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/draft/branches.zig b/zig/src/families/deepseek_v41/draft/branches.zig
+index d2bf3a34..c6aebeb5 100644
+--- a/zig/src/families/deepseek_v41/draft/branches.zig
++++ b/zig/src/families/deepseek_v41/draft/branches.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ const lanes = @import("lanes");
+ const iface = @import("iface.zig");
+ 
+-pub const max_rows = 64;
++pub const max_rows = 128;
+ pub const unrun: u32 = std.math.maxInt(u32);
+ const none: u8 = std.math.maxInt(u8);
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f6dae87c..5d498052 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -222,7 +222,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+ }
+ 
+ /// TF_DSV41_DRAFT_PLAIN_STREAMS' largest value: the most slots a server runs (TF_DSV41_SLOTS).
+-pub const max_plain_streams = 16;
++pub const max_plain_streams = 64;
+ 
+ /// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, rows cap).
+ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings {
+diff --git a/zig/src/families/deepseek_v41/draft/calib_measure.zig b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+index bec27959..b14559ba 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_measure.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+@@ -170,7 +170,7 @@ fn ceilDiv(a: u32, b: u32) u32 {
+ pub const Seg = struct { slot: u32, rows: u32 };
+ pub const What = union(enum) { sweep: u32, recheck: u32, shared: u32, draft };
+ pub const Run = struct {
+-    segs: [4]Seg = undefined,
++    segs: [8]Seg = undefined,
+     nsegs: u8 = 0,
+     warm: bool,
+     what: What,
+@@ -321,7 +321,7 @@ pub const Plan = struct {
+     /// A shared window of `b` rows over as many slots as it needs.
+     fn wideRun(b: u32, j: u32, warm: bool) Run {
+         const k = ceilDiv(b, slot_rows);
+-        var parts: [4]u32 = undefined;
++        var parts: [8]u32 = undefined;
+         split(b, parts[0..k]);
+         var x: Run = .{ .warm = warm, .what = .{ .shared = j }, .nsegs = @intCast(k) };
+         for (x.segs[0..k], parts[0..k], 0..) |*s, rows, i| s.* = .{ .slot = @intCast(i), .rows = rows };
+diff --git a/zig/src/families/deepseek_v41/draft/costs.zig b/zig/src/families/deepseek_v41/draft/costs.zig
+index 04e67cd2..627773bd 100644
+--- a/zig/src/families/deepseek_v41/draft/costs.zig
++++ b/zig/src/families/deepseek_v41/draft/costs.zig
+@@ -2,11 +2,11 @@
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ 
+-pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
++pub const max_rows = 128; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+ pub const slot_rows = 16; // a slot's window at most (MAX_ROWS)
+ pub const max_draft_slots = 4; // reachable D[S, W] draft table width (S = 1..4)
+ pub const max_draft_widths = 6; // indexed by width W = 1..5
+-pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
++pub const wide = [_]u32{ 24, 32, 48, 64, 96, 128 }; // the shared buckets calib.py times on several slots
+ 
+ /// `verify[r - 1]`: ms of a window of r rows in total; `draft`: one DSpark pass; `slot`: each further slot's ms.
+ /// `draft_narrow[s - 1]` / `draft_wide[s - 1]`: direct graphed D[S, W] pass ms for S=1..4 (0.0 = fallback to `draft`).
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31b518f4..980d5a47 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -162,7 +162,7 @@ pub const Depth = struct {
+     last_round_width: u32 = 0,
+     diag_zero_depth: u64 = 0,
+ 
+-    const costs_rows = 64;
++    const costs_rows = 128;
+ 
+     /// `costs` is copied; `block` is the DSpark block (the calibration's positions).
+     pub fn init(gpa: Allocator, costs: Costs, block: usize, set: Settings) !Depth {
+@@ -363,7 +363,7 @@ pub const Depth = struct {
+         }
+         var any_sampled = false;
+         for (is_sampled) |sm| any_sampled = any_sampled or sm;
+-        var qmat: [16][5]f64 = undefined;
++        var qmat: [64][5]f64 = undefined;
+         const cap_w: usize = @min(@as(usize, wide), 5);
+         const tail_cap: f64 = if (S == 1 and any_sampled) 0.97 else 0.92;
+         const step_up_thresh: f64 = if (S == 1 and any_sampled) 1.002 else 1.005;
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index 380203ca..77063a1b 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -9,7 +9,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     var opts = opts_in;
+     const b = opts.shape.block;
+     const c = opts.shape.candidates;
+-    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > 16 or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
++    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > 64 or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
+     const x = try gpa.create(ln.Lanes);
+     errdefer gpa.destroy(x);
+     const set = blk: {
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 83b4aba4..b47e723e 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -88,8 +88,8 @@ pub const Lanes = struct {
+     spec: ?spec_mod.Spec = null,
+     /// each slot's stream state (null: free)
+     by_slot: []?*St,
+-    retired: [16]bool = @splat(false),
+-    release_requested: [16]bool = @splat(false),
++    retired: [64]bool = @splat(false),
++    release_requested: [64]bool = @splat(false),
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+ 
+@@ -258,7 +258,7 @@ pub const Lanes = struct {
+     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
+-        var ps: [16]iface.Target.Piece = undefined;
++        var ps: [64]iface.Target.Piece = undefined;
+         if (list.len > ps.len) return error.TooManySlots;
+         for (list, ps[0..list.len]) |p, *q| {
+             const st = try x.get(p.stream);
+@@ -271,7 +271,7 @@ pub const Lanes = struct {
+     fn roundFinals(ptr: *anyopaque, streams: []const *Stream) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
+-        var fs: [16]iface.Target.Final = undefined;
++        var fs: [64]iface.Target.Final = undefined;
+         if (streams.len > fs.len) return error.TooManySlots;
+         for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
+         return x.target.runReplays(fs[0..streams.len]);
+@@ -409,9 +409,9 @@ pub const Lanes = struct {
+         if (!sp.roundAllowed(tree_round, nucleus)) return;
+         if (x.plainRound(windows)) return; // the plain switch: no pass runs for a round this wide
+         const Elig = struct { slot: u32, start: u64, n_rows: u32, sampled: bool };
+-        var elig: [16]Elig = undefined;
+-        var slot_ids: [16]u32 = undefined;
+-        var sm_flags: [16]bool = undefined;
++        var elig: [64]Elig = undefined;
++        var slot_ids: [64]u32 = undefined;
++        var sm_flags: [64]bool = undefined;
+         var n_elig: usize = 0;
+         for (windows, segs) |w, g| {
+             const st = x.get(w.stream) catch continue;
+@@ -487,7 +487,7 @@ pub const Lanes = struct {
+         try sp.run(x.pass, x.opts.siblings > 0);
+     }
+ 
+-    const lanes_max_rows = 64;
++    const lanes_max_rows = 128;
+ 
+     fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+         const x = self(ptr);
+@@ -577,9 +577,9 @@ pub const Lanes = struct {
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) {
+             if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
+-                var slot_ids: [16]u32 = undefined;
+-                var sm_flags: [16]bool = undefined;
+-                const nn = @min(n, 16);
++                var slot_ids: [64]u32 = undefined;
++                var sm_flags: [64]bool = undefined;
++                const nn = @min(n, 64);
+                 for (asks[0..nn], 0..) |ask, ii| {
+                     slot_ids[ii] = ask.slot;
+                     sm_flags[ii] = ask.params.sampled;
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 366d8cf9..5803aae8 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -710,7 +710,7 @@ pub const Chain = struct {
+     const roles = [_][]const u8{ emit.chain_roles.cand, emit.chain_roles.cval, emit.chain_roles.hid, emit.chain_roles.anchor, emit.chain_roles.ipar, emit.chain_roles.fpar, emit.chain_roles.draft, emit.chain_roles.conf, emit.chain_roles.scr };
+ 
+     pub fn init(gpa: std.mem.Allocator, r: *run.Runner, n: usize, slots: usize, c: usize, hidden: usize, conf: bool) !*Chain {
+-        if (c > emit.chain_kp or slots > 16) return error.Shape;
++        if (c > emit.chain_kp or slots > 64) return error.Shape;
+         const x = try gpa.create(Chain);
+         errdefer gpa.destroy(x);
+         const rows = n * slots;
+@@ -791,7 +791,7 @@ pub const Chain = struct {
+     /// ds_out's part (graphable): the region at round row `at` as cand / cval rows, the head hidden kept at those rows.
+     pub fn layout(x: *Chain, r: *run.Runner, gathered: u64, world: usize, rows: usize, k: usize, at: usize, hid: u64) !void {
+         if (!x.useCuda()) {
+-            var cs: [32]Copy2D = undefined;
++            var cs: [64]Copy2D = undefined;
+             for (reorder(world, rows, k, at, &cs)) |cp| {
+                 const p: cuda.abi.Memcpy2D = .{
+                     .src = gathered + cp.src,
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 6af005bd..71a46172 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -46,9 +46,9 @@ pub const SlotPass = struct {
+     force_w: u32 = 0,
+     emit_j_cfg: u32 = 0,
+     /// per-slot causal adaptive width state (rank 0 selects width and syncs in op_arm / op_propose)
+-    slot_wide: [16]bool = @splat(false),
+-    slot_conf_tail: [16]f32 = @splat(0),
+-    slot_last_n: [16]u32 = @splat(0),
++    slot_wide: [64]bool = @splat(false),
++    slot_conf_tail: [64]f32 = @splat(0),
++    slot_last_n: [64]u32 = @splat(0),
+     /// explicit calibration override width (bypasses economic/adaptive width selection during boot calib)
+     calib_width_override: ?u32 = null,
+     /// rank-0 aggregate round width set by Lanes before arming / proposing (0 = use legacy chooseWidthSlots)
+@@ -93,12 +93,12 @@ pub const SlotPass = struct {
+     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
+     begun: ?Begun = null,
+     begun_host: bool = false,
+-    order: [16]usize = undefined,
+-    begun_asks: [16]iface.Ask = undefined,
++    order: [64]usize = undefined,
++    begun_asks: [64]iface.Ask = undefined,
+ 
+     /// the speculative round from the row window's device pick: the row windows' state, armed windows, scratch
+     bat: ?*const batch.Batch = null,
+-    armed: [16]?Arm = @splat(null),
++    armed: [64]?Arm = @splat(null),
+     dl: ?Dl = null,
+     begun_dev: bool = false,
+     dscr: ?cuda.DeviceBuffer = null,
+@@ -120,18 +120,18 @@ pub const SlotPass = struct {
+ 
+     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
+ 
+-    pub const Begun = struct { n: usize, width: u32, emit_j: u32 = 0, groups: [16][2]usize, ng: usize, full: bool = false };
++    pub const Begun = struct { n: usize, width: u32, emit_j: u32 = 0, groups: [64][2]usize, ng: usize, full: bool = false };
+ 
+     const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, emit_j: u32 = 0, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
+     const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+-    const Dl = struct { k: usize, width: u32, emit_j: u32 = 0, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
+-    /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
++    const Dl = struct { k: usize, width: u32, emit_j: u32 = 0, slots: [64]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
++    /// dscr / hscr layout (i64): ids [64], picks [64], segs [32][3], acc [32][3], mem [32][32][3]
+     pub const scr_ids = 0;
+-    pub const scr_picks = 64;
+-    pub const scr_segs = 128;
+-    pub const scr_acc = scr_segs + 48;
+-    pub const scr_mem = scr_acc + 48;
+-    pub const scr_len = scr_mem + 16 * 48;
++    pub const scr_picks = 128;
++    pub const scr_segs = 256;
++    pub const scr_acc = scr_segs + 192;
++    pub const scr_mem = scr_acc + 192;
++    pub const scr_len = scr_mem + 64 * 192;
+ 
+     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
+@@ -299,7 +299,7 @@ pub const SlotPass = struct {
+                 try x.dev.?.initMarkovFp8(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+-                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
++                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 64) {
+                     x.bat = b;
+                     x.dscr = try cuda.DeviceBuffer.alloc(r.d, 8 * scr_len);
+                     x.hscr = try cuda.HostBuffer.alloc(r.d, 8 * scr_len);
+@@ -459,7 +459,7 @@ pub const SlotPass = struct {
+         x.dropDevice();
+         x.sendOp(&.{ rows.op_reset, slot }) catch |e| std.log.err("slot drafts: the draft reset did not reach the followers ({t})", .{e});
+         if (slot < x.nslots) x.valid[slot] = 0;
+-        if (slot < 16) {
++        if (slot < 64) {
+             x.slot_wide[slot] = false;
+             x.slot_conf_tail[slot] = 0;
+             x.slot_last_n[slot] = 0;
+@@ -486,7 +486,7 @@ pub const SlotPass = struct {
+     }
+ 
+     pub fn noteVerify(x: *SlotPass, slot: u32, verify_rows: u32) void {
+-        if (x.narrow == 0 or slot >= 16) return;
++        if (x.narrow == 0 or slot >= 64) return;
+         const block = x.f.cfg.dspark_block;
+         const vdrafts = verify_rows -| 1;
+         if (vdrafts > x.narrow) {
+@@ -497,7 +497,7 @@ pub const SlotPass = struct {
+     }
+ 
+     pub fn recordConf(x: *SlotPass, slot: u32, n: u32, conf: []const f32) void {
+-        if (x.narrow == 0 or slot >= 16) return;
++        if (x.narrow == 0 or slot >= 64) return;
+         x.slot_last_n[slot] = n;
+         var p: f32 = 1.0;
+         for (0..@min(n, x.narrow)) |i| p *= conf[i];
+@@ -510,7 +510,7 @@ pub const SlotPass = struct {
+         if (x.force_w > 0 and x.hasWidth(x.force_w)) return x.force_w;
+         if (!x.hasPortfolio()) return block;
+         if (x.round_width > 0 and x.hasWidth(x.round_width)) return x.round_width;
+-        if (x.narrow > 0) return if (slot < 16 and x.slot_wide[slot]) block else x.narrow;
++        if (x.narrow > 0) return if (slot < 64 and x.slot_wide[slot]) block else x.narrow;
+         return block;
+     }
+ 
+@@ -550,10 +550,10 @@ pub const SlotPass = struct {
+             try x.devLaunchRound(asks);
+             return x.devFinishRound(asks, out);
+         }
+-        var order: [16]usize = undefined;
++        var order: [64]usize = undefined;
+         for (order[0..asks.len], 0..) |*o, i| o.* = i;
+         std.sort.insertion(usize, order[0..asks.len], asks, bySlot);
+-        var gs: [16][2]usize = undefined;
++        var gs: [64][2]usize = undefined;
+         const ng = rows.groups(asks.len, x.group, &gs);
+         const n: usize = x.f.cfg.dspark_block;
+         const c: usize = x.f.comm.world() * x.one.k;
+@@ -561,14 +561,14 @@ pub const SlotPass = struct {
+         var scratch = std.heap.ArenaAllocator.init(x.gpa);
+         defer scratch.deinit();
+         for (gs[0..ng]) |g| {
+-            var ms: [16]rows.Member = undefined;
++            var ms: [64]rows.Member = undefined;
+             const idx = order[g[0]..g[1]];
+             for (idx, ms[0..idx.len]) |i, *m| {
+                 const a = asks[i];
+                 if (a.slot >= x.nslots) return error.Slots;
+                 m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+             }
+-            var buf: [2 + 3 * 16]i64 = undefined;
++            var buf: [2 + 3 * 64]i64 = undefined;
+             try x.sendOp(try rows.proposeMsg(ms[0..idx.len], &buf));
+             try x.runGroup(ms[0..idx.len]);
+             // each slot's chain over its own rows of the pass
+@@ -635,7 +635,7 @@ pub const SlotPass = struct {
+                 if (msg.len != 2) return error.BadPlan;
+                 const s: usize = @intCast(msg[1]);
+                 if (s < x.nslots) x.valid[s] = 0;
+-                if (s < 16) x.armed[s] = null;
++                if (s < 64) x.armed[s] = null;
+             },
+             rows.op_ingest => {
+                 if (msg.len != 6 or msg[1] < 0 or msg[1] >= x.nslots) return error.BadPlan;
+@@ -655,7 +655,7 @@ pub const SlotPass = struct {
+                 try e.run(e.ptr, msg);
+             },
+             rows.op_propose => {
+-                var ms: [16]rows.Member = undefined;
++                var ms: [64]rows.Member = undefined;
+                 if (x.devOn()) {
+                     // the leader's group, run alike at its row of the round: same graph keys and order on every rank
+                     const has_w = x.hasPortfolio();
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 170d4061..696b4e60 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -107,7 +107,7 @@ pub fn dropDevice(x: *SlotPass) void {
+ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     const b = x.bat orelse return;
+-    if (pick.chain or pick.n != b.n or pick.n > 64) return;
++    if (pick.chain or pick.n != b.n or pick.n > 128) return;
+     const r = x.f.runner;
+     try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.dscr.?.ptr + 8 * scr_picks, pick.out, 8 * @as(usize, pick.n), r.stream.handle), "cuMemcpyDtoDAsync");
+     for (&x.armed) |*am| if (am.*) |*a| if (!a.sampled) {
+@@ -126,7 +126,7 @@ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, samp: ?fwd.F
+     const b = x.bat orelse return;
+     for (&x.armed, 0..) |*am, sl| if (am.*) |*a| if (a.sampled) {
+         const pd = b.pend[sl] orelse continue;
+-        if (pd.stashed or pd.a != row0 or pd.n != n or pd.a + pd.n > 64) continue;
++        if (pd.stashed or pd.a != row0 or pd.n != n or pd.a + pd.n > 128) continue;
+         const r = x.f.runner;
+         try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.dscr.?.ptr + 8 * (scr_picks + pd.a), chosen, 8 * @as(usize, n), r.stream.handle), "cuMemcpyDtoDAsync");
+         a.chosen = true;
+@@ -139,7 +139,7 @@ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, samp: ?fwd.F
+ pub fn tryLaunch(x: *SlotPass) !void {
+     const b = x.bat orelse return;
+     if (x.begun != null or !x.devReady()) return;
+-    var slots: [16]u32 = undefined;
++    var slots: [64]u32 = undefined;
+     var k: usize = 0;
+     for (x.armed[0..x.nslots], 0..) |am, sl| if (am) |a| {
+         const pd = b.pend[sl] orelse continue;
+@@ -179,7 +179,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         if (ej == 0 or ej > n) ej = n;
+     }
+     const grp = x.activeGroup(n);
+-    var gs0: [16][2]usize = undefined;
++    var gs0: [64][2]usize = undefined;
+     const ng0 = rows.groups(k, grp, &gs0);
+     const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+     var fparams: [4]FullSlotParam = @splat(.{});
+@@ -251,16 +251,16 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         if (x.side) |*sd| sd.serial += 1;
+     }
+     // the groups as devLaunchRound forms them (slots sorted, rows.groups), each staged on the device and launched
+-    var gs: [16][2]usize = undefined;
++    var gs: [64][2]usize = undefined;
+     const ng = rows.groups(k, grp, &gs);
+     const W: u32 = f.cfg.window;
+     const ring: u32 = @intCast(emit.ringRows(f.cfg));
+     const s64 = r.addressOf("w.ds.i64") orelse return error.Unbound;
+     const s32 = r.addressOf("w.ds.i32") orelse return error.Unbound;
+     for (gs[0..ng]) |g| {
+-        var ms: [16]rows.Member = undefined;
++        var ms: [64]rows.Member = undefined;
+         const gk = g[1] - g[0];
+-        const mem = h[scr_mem + 48 * (g[0] % 16) ..][0 .. 3 * gk];
++        const mem = h[scr_mem + 192 * (g[0] % 64) ..][0 .. 3 * gk];
+         for (slots[g[0]..g[1]], ms[0..gk], 0..) |sl, *m, i| {
+             m.* = .{ .slot = sl, .anchor = 0, .start = b.pend[sl].?.start, .valid = x.valid[sl] };
+             mem[3 * i ..][0..3].* = .{ @intCast(g[0] + i), sl, @intCast(x.valid[sl]) };
+@@ -271,7 +271,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         rows.stage(lay, n, W, ring, x.one.shape.noise, ms[0..gk], sv[0], sv[1]);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s64, .len = 8 * @as(usize, @intCast(lay.len64)) }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s32, .len = 4 * @as(usize, @intCast(lay.end32)) }, 0, std.mem.sliceAsBytes(sv[1][0..@intCast(lay.end32)]), r.stream.handle);
+-        const moff = 8 * (scr_mem + 48 * (g[0] % 16));
++        const moff = 8 * (scr_mem + 192 * (g[0] % 64));
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + moff, .len = 8 * 3 * gk }, 0, std.mem.sliceAsBytes(mem), r.stream.handle);
+         try ops.dsStageRows(dev + 8 * scr_acc, dev + moff, gk, s64, s32, n, W, ring, x.one.shape.noise, .{ lay.ids, lay.positions, lay.tokens, lay.counts, lay.lo, lay.hi });
+         if (use_full) try d.stageFullParams(fparams[0..gk]);
+@@ -387,7 +387,7 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     const d = x.dev.?;
+     for (x.order[0..asks.len], 0..) |*o, i| o.* = i;
+     std.sort.insertion(usize, x.order[0..asks.len], asks, bySlot);
+-    var sls: [16]u32 = undefined;
++    var sls: [64]u32 = undefined;
+     for (x.order[0..asks.len], 0..) |i, j| sls[j] = asks[i].slot;
+     const width: u32 = if (d.stats.passes < dsd.check_passes) x.f.cfg.dspark_block else x.chooseWidthSlots(sls[0..asks.len]);
+     const emit_j: u32 = x.emitJForWidth(width);
+@@ -432,7 +432,7 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+         return;
+     }
+     for (b.groups[0..b.ng], 0..) |g, gi| {
+-        var ms: [16]rows.Member = undefined;
++        var ms: [64]rows.Member = undefined;
+         const idx = x.order[g[0]..g[1]];
+         for (idx, ms[0..idx.len]) |i, *m| {
+             const a = asks[i];
+@@ -440,8 +440,8 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+         }
+         // the device path's op carries the group's first row of the round (and active width when portfolio active), last
+-        var buf: [4 + 3 * 16]i64 = undefined;
+-        const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * 16]);
++        var buf: [4 + 3 * 64]i64 = undefined;
++        const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * 64]);
+         buf[msg.len] = @intCast(g[0] * n);
+         if (x.hasPortfolio()) {
+             buf[msg.len + 1] = @intCast(width);
+@@ -467,8 +467,8 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+ pub fn launchChain(x: *SlotPass, asks: []const iface.Ask, width: u32) !bool {
+     const d = x.dev orelse return false;
+     const ch = d.chain orelse return false;
+-    var an: [16]u32 = undefined;
+-    var ps: [16]dspark.Params = undefined;
++    var an: [64]u32 = undefined;
++    var ps: [64]dspark.Params = undefined;
+     for (x.order[0..asks.len], 0..) |i, j| {
+         an[j] = asks[i].anchor;
+         ps[j] = asks[i].params;
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 14a5da87..1aa5ba05 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -44,8 +44,8 @@ pub const op_ced_multi: i64 = 53;
+ /// Several slots' CED decoder replays in one run (TF_DSV41_REPLAY_RUNS), every rank; `out`: tails, taps.
+ pub fn replayMulti(f: *Forward, slots: []const u32, out: []ft.Replayed) !void {
+     if (f.leads()) {
+-        var msg: [2 + 16]i64 = undefined;
+-        if (slots.len > 16) return error.BadWindow;
++        var msg: [2 + 64]i64 = undefined;
++        if (slots.len > 64) return error.BadWindow;
+         msg[0] = op_ced_multi;
+         msg[1] = @intCast(slots.len);
+         for (slots, msg[2 .. 2 + slots.len]) |s, *y| y.* = s;
+@@ -307,8 +307,8 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+         },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+-            if (ns == 0 or ns > 16 or msg.len < 2 + 3 * ns) return error.BadPlan;
+-            var segs: [16]ft.MultiSeg = undefined;
++            if (ns == 0 or ns > 64 or msg.len < 2 + 3 * ns) return error.BadPlan;
++            var segs: [64]ft.MultiSeg = undefined;
+             prompt.clearRetainingCapacity();
+             for (msg[2 + 3 * ns ..]) |t| try prompt.append(f.gpa, @intCast(t));
+             var at: usize = 0;
+@@ -323,10 +323,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+         },
+         op_ced_multi => {
+             const ns: usize = @intCast(msg[1]);
+-            if (ns < 2 or ns > 16 or msg.len != 2 + ns) return error.BadPlan;
+-            var slots: [16]u32 = undefined;
++            if (ns < 2 or ns > 64 or msg.len != 2 + ns) return error.BadPlan;
++            var slots: [64]u32 = undefined;
+             for (msg[2..], slots[0..ns]) |x, *y| y.* = @intCast(x);
+-            var out: [16]ft.Replayed = undefined;
++            var out: [64]ft.Replayed = undefined;
+             try f.replayMulti(slots[0..ns], &out);
+         },
+         op_ced_finish => {
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 3dff7406..23df037e 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -81,6 +81,7 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     g.current = cs;
+     defer g.current = &.{};
+     const t0 = ph.nowNs();
++    try r.join(); // close any uncaptured side-stream fork before stream capture
+     const fp = f.fingerprint(g);
+     // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
+     const at = if (g.split) |rg| hooks.set.round_graph.?.splitAt(cs, rg.head) else null;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index da705107..638f787d 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -25,7 +25,7 @@ const ready = pf_glue.ready;
+ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     const st = pf.state(f);
+     const sw = f.pf_switch orelse return error.Unsupported;
+-    if (segs.len == 0 or segs.len > 16) return error.BadWindow;
++    if (segs.len == 0 or segs.len > 64) return error.BadWindow;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -50,7 +50,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     try ready(f);
+     // the pages of every segment's positions, before any launch (each on its slot's table)
+     if (f.kv) |kx| {
+-        var needs: [16]@import("pool_growth.zig").Need = undefined;
++        var needs: [64]@import("pool_growth.zig").Need = undefined;
+         for (segs, needs[0..segs.len]) |sg, *need| {
+             need.* = .{ .slot = kx.slots[sg.slot], .end = sg.start + sg.ids.len };
+         }
+@@ -80,7 +80,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+ 
+ /// Whether a multi-segment run takes `segs` (promptMulti's refusals), checked before the leader sends it.
+ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
+-    if (f.pf_switch == null or segs.len < 2 or segs.len > 16) return false;
++    if (f.pf_switch == null or segs.len < 2 or segs.len > 64) return false;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -104,7 +104,7 @@ pub const Replayed = @import("forward_types.zig").Replayed;
+ 
+ /// Whether a batched decoder replay takes `segs`, checked before the leader sends it (emitMulti's refusals).
+ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+-    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > 16) return false;
++    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > 64) return false;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -126,7 +126,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     const st = pf.state(f);
+     const sw = f.pf_switch orelse return error.Unsupported;
+-    if (st.mode != .replay or slots.len < 2 or slots.len > 16 or out.len < slots.len) return error.BadWindow;
++    if (st.mode != .replay or slots.len < 2 or slots.len > 64 or out.len < slots.len) return error.BadWindow;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+diff --git a/zig/src/families/deepseek_v41/grammar_gpu.zig b/zig/src/families/deepseek_v41/grammar_gpu.zig
+index 401d3f4d..dc66ea18 100644
+--- a/zig/src/families/deepseek_v41/grammar_gpu.zig
++++ b/zig/src/families/deepseek_v41/grammar_gpu.zig
+@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
+ pub const Row = struct { row: u32, bits: []const u32 };
+ 
+ /// The most masked rows one forward stages (a row window's).
+-pub const max_rows = 64;
++pub const max_rows = 128;
+ 
+ /// The rows the next picks mask, as rank 0 staged them and its followers received them.
+ pub const Staged = struct {
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index d79930d0..b8207e14 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -8,7 +8,7 @@ const calls = @import("block_calls.zig");
+ pub const gc = cuda.graph_cache;
+ 
+ /// the graphed row counts (a window's rows are exact; this caps them)
+-pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
++pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 96, 128 };
+ /// context buckets 0-15 are `size` tokens each; past them each ends `grow` x further
+ pub const linear = 16;
+ 
+@@ -37,7 +37,7 @@ pub const Settings = struct {
+     floor_hold: bool = false,
+ 
+     pub fn validate(s: Settings) !void {
+-        if (s.bucket == 0 or s.rows_max == 0 or s.rows_max > 64 or s.max > std.math.maxInt(u32) / 2)
++        if (s.bucket == 0 or s.rows_max == 0 or s.rows_max > 128 or s.max > std.math.maxInt(u32) / 2)
+             return error.BadGraphBucket;
+         if (!std.math.isFinite(s.grow) or s.grow < 1 or s.grow > 16) return error.BadGraphBucket;
+         if (!std.math.isFinite(s.room.cost_gib) or s.room.cost_gib < 0 or !std.math.isFinite(s.room.keep_gib) or s.room.keep_gib < 0)
+@@ -59,8 +59,8 @@ pub const Settings = struct {
+         s.grow = try @import("sys").environment.read(f64, "TF_DSV41_GRAPH_BUCKET_GROW", 1.25);
+         try canonicalNumber("TF_DSV41_GRAPH_ROWS_MAX");
+         const rows = try @import("sys").environment.read(u64, "TF_DSV41_GRAPH_ROWS_MAX", 64);
+-        if (rows == 0 or rows > 64) {
+-            if (!@import("builtin").is_test) std.log.err("TF_DSV41_GRAPH_ROWS_MAX={d}: graph capture requires 1..64", .{rows});
++        if (rows == 0 or rows > 128) {
++            if (!@import("builtin").is_test) std.log.err("TF_DSV41_GRAPH_ROWS_MAX={d}: graph capture requires 1..128", .{rows});
+             return error.InvalidEnvironment;
+         }
+         s.rows_max = @intCast(rows);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 19fa7866..7118b74f 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -358,14 +358,14 @@ pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: us
+ /// A row window's slots' (accepted, bonus, next position) into `acc` [k][3] from `picks`, `ids` and `segs`.
+ pub fn dsAcceptRows(o: Ops, picks: u64, ids: u64, segs: u64, k: usize, acc: u64) !void {
+     const f = o.f.ds_accept_rows orelse return error.Unsupported;
+-    if (k < 1 or k > 32) return error.Shape;
++    if (k < 1 or k > 64) return error.Shape;
+     var a: cuda.Args = .{};
+     a.add(picks);
+     a.add(ids);
+     a.add(segs);
+     a.add(@as(i32, @intCast(k)));
+     a.add(acc);
+-    try o.go(f, .{ 1, 1, 1 }, 32, 0, null, &a);
++    try o.go(f, .{ 1, 1, 1 }, 64, 0, null, &a);
+ }
+ 
+ /// A several-slot pass's position-dependent statics for `g` members `mem` [g][3], from acc's bonus and position.
+diff --git a/zig/src/families/deepseek_v41/kernels_kv_glue.zig b/zig/src/families/deepseek_v41/kernels_kv_glue.zig
+index 47b71369..26643523 100644
+--- a/zig/src/families/deepseek_v41/kernels_kv_glue.zig
++++ b/zig/src/families/deepseek_v41/kernels_kv_glue.zig
+@@ -36,7 +36,7 @@ pub const Ops = struct {
+     f: *const Functions,
+     stream: cuda.Stream,
+     pub fn normStore(o: Ops, a: Args, n: usize) !void {
+-        if (n == 0 or n > 64 or a.x_stride < 512 or a.cs_stride < 64 or a.v_stride < 576 or a.s_stride < 8 or
++        if (n == 0 or n > 128 or a.x_stride < 512 or a.cs_stride < 64 or a.v_stride < 576 or a.s_stride < 8 or
+             a.ring <= 0 or (a.ring & (a.ring - 1)) != 0 or a.inv_k != 1.0 / 512.0 or
+             (a.rows != 0 and a.rows != 1) or (a.rows == 1 and a.sl == 0)) return error.Shape;
+         var args: cuda.Args = .{};
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 73c3de5e..f4af37d7 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -35,6 +35,7 @@ pub const Functions = struct {
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+     narrow_extra: [rg.narrow_extra_rts.len]cuda.Function,
++    oea_cap: ?cuda.Function = null,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
+@@ -121,6 +122,7 @@ pub const Functions = struct {
+         inline for (rg.narrow_extra_rts, 0..) |rt, i| {
+             f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(rt, 2));
+         }
++        f.oea_cap = m_rg.function("dsv41_rg_oea_cap") catch null;
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -575,20 +577,41 @@ pub const Ops = struct {
+     }
+ 
+     /// dsv41_rg_route_cuda: (rt, nw, ew) a wide instance, or ew 0 the narrow kernel (default carveout).
+-    pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) !void {
++    /// When oea_cap > 0, runs GEMV with select=0 and launches single-CTA dsv41_rg_oea_cap(a, oea_cap) right after.
++    pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize, oea_cap: c_int) !void {
+         try rg.check(a, rt, nw, ew, lg_len, cnt_len);
+         if (a.R == 0) return;
+         const E: usize = @intCast(a.E);
+         const R: usize = @intCast(a.R);
++        const use_oea = oea_cap > 0 and a.select != 0 and o.f.oea_cap != null;
++        var a_gemv = a;
++        if (use_oea) {
++            a_gemv.select = 0;
++            a_gemv.group = 0;
++        }
+         var args: cuda.Args = .{};
+-        args.add(a);
++        args.add(a_gemv);
+         if (ew == 0) {
+             if (nw == 2) if (std.mem.indexOfScalar(u32, &rg.narrow_extra_rts, rt)) |ei| {
+-                return o.go(o.f.narrow_extra[ei], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++                try o.go(o.f.narrow_extra[ei], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++                if (use_oea) {
++                    var oargs: cuda.Args = .{};
++                    oargs.add(a);
++                    oargs.add(oea_cap);
++                    try o.go(o.f.oea_cap.?, .{ 1, 1, 1 }, 384, 0, null, &oargs);
++                }
++                return;
+             };
+             const ri = std.mem.indexOfScalar(u32, &rg.rts, rt).?;
+             const ni = std.mem.indexOfScalar(u32, &rg.narrow, nw).?;
+-            return o.go(o.f.narrow[ri][ni], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++            try o.go(o.f.narrow[ri][ni], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++            if (use_oea) {
++                var oargs: cuda.Args = .{};
++                oargs.add(a);
++                oargs.add(oea_cap);
++                try o.go(o.f.oea_cap.?, .{ 1, 1, 1 }, 384, 0, null, &oargs);
++            }
++            return;
+         }
+         const ri = std.mem.indexOfScalar(u32, &rg.rts, rt).?;
+         var wi: usize = 0;
+@@ -596,6 +619,12 @@ pub const Ops = struct {
+             wi = j;
+         };
+         try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++        if (use_oea) {
++            var oargs: cuda.Args = .{};
++            oargs.add(a);
++            oargs.add(oea_cap);
++            try o.go(o.f.oea_cap.?, .{ 1, 1, 1 }, 384, 0, null, &oargs);
++        }
+     }
+ 
+     /// Fused rot_in + quant_e4m3 + FP8 pfdense GEMM (returns true if executed on FP8 fast path, false if caller should fall back to rot_in + pfdGemm).
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index ed03dfa7..23290175 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -291,7 +291,7 @@ fn pruneArg(c: Call, i: usize) !ops.rg.Prune {
+ 
+ // tf_dsv41_router_gemv_v2.route (router_gemv.cpp / dsv41_rg_route_cuda)
+ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+-    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps", "anchor_stride" } };
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps", "anchor_stride", "oea_cap" } };
+     const x = try c.tensor(0);
+     const w = try c.tensor(1);
+     const lg = try c.tensor(5);
+@@ -325,7 +325,8 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+         .prune = try pruneArg(c, 20),
+         .eps = if (try c.opt(21)) |_| @floatCast(try c.float(21)) else 0,
+     };
+-    try o.route(a, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
++    const oea_cap: c_int = if (try c.opt(23)) |_| @intCast(try c.int(23)) else 0;
++    try o.route(a, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)), oea_cap);
+     return true;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index dc9ec650..1e1b827a 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -139,7 +139,7 @@ pub const mhc = struct {
+     pub const MAXR = 16;
+     pub const ROWB = 128;
+     /// coef_kernel is a CTA a row: TF_DSV41_MHC_PFDEC launches it past MAXR, up to a decode window's 64 rows
+-    pub const COEF_ROWS = 64;
++    pub const COEF_ROWS = 128;
+ 
+     pub const Args = extern struct {
+         x: u64 = 0,
+diff --git a/zig/src/families/deepseek_v41/kv_state.zig b/zig/src/families/deepseek_v41/kv_state.zig
+index 911c9c69..7e32296f 100644
+--- a/zig/src/families/deepseek_v41/kv_state.zig
++++ b/zig/src/families/deepseek_v41/kv_state.zig
+@@ -25,7 +25,7 @@ pub const State = struct {
+     // A failed copy leaves the transaction active. The owner must retry or retain its buffers.
+     pub fn begin(s: *State, regions: []const Region, c: Copy, n: u32) !void {
+         if (s.pending != null) return error.CacheTransactionActive;
+-        if (n == 0 or n > 64 or s.position > std.math.maxInt(u64) - @as(u64, n)) return error.BadWindow;
++        if (n == 0 or n > 128 or s.position > std.math.maxInt(u64) - @as(u64, n)) return error.BadWindow;
+         for (regions) |r| {
+             _ = std.math.mul(usize, r.row_bytes, r.rows) catch return error.BadRegion;
+             if (r.row_bytes == 0 or r.rows == 0 or (r.kind == .ring and n > r.rows)) return error.BadRegion;
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 57a0ade8..0c6457b1 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -159,6 +159,7 @@ fn dtSize(dt: calls.Dt) i64 {
+ /// A prefill segment's calls, as Runner.window, but a union kept in row blocks attends block by block (`k`: ?*Kv).
+ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, start: u64, cs: []const calls.Call) !void {
+     try r.guard(cs);
++    errdefer r.dropForks();
+     if (k) |kx| if (kx.blocks.items.len > 0) for (cs) |*c| if (readsExchange(c)) try guardBlocks(gpa, r, kx, c);
+     if (s.lazy) |*z| if (z.buf == null and names(cs, lazy_role)) try acquire(z, r);
+     const p = r.prof;
+@@ -173,6 +174,7 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
+         try r.issue(c);
+         if (p) |x| try x.after(r.stream);
+     }
++    try r.join();
+     if (p) |x| try x.end(r.stream);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/pool_growth.zig b/zig/src/families/deepseek_v41/pool_growth.zig
+index c2d936b3..3a7f334d 100644
+--- a/zig/src/families/deepseek_v41/pool_growth.zig
++++ b/zig/src/families/deepseek_v41/pool_growth.zig
+@@ -7,11 +7,11 @@ pub const Need = struct { slot: *sessions.Slot, end: u64 };
+ 
+ /// No device table or model state is changed here; failed agreement retains ownership for fatal teardown.
+ pub fn reserve(agree: ?lockstep.Agree, needs: []const Need) !void {
+-    if (needs.len > 16) return error.Slots;
+-    var before: [16]u64 = undefined;
+-    var over: [16]u32 = undefined;
+-    var quota: [16]?u32 = undefined;
+-    var origin: [16]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
++    if (needs.len > 64) return error.Slots;
++    var before: [64]u64 = undefined;
++    var over: [32]u32 = undefined;
++    var quota: [32]?u32 = undefined;
++    var origin: [64]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
+     for (needs, 0..) |n, i| {
+         if (n.end > @as(u64, n.slot.max_pages) * n.slot.pool.page) return error.PastCapacity;
+         before[i] = n.slot.tokens();
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 8d37b417..61065cce 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -2,7 +2,7 @@
+ 
+ const std = @import("std");
+ 
+-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
++pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 96, 128 };
+ /// rows a slot's window holds at most (graphs.MAX_ROWS)
+ pub const seg_max = 16;
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 1ff0441f..7a83097e 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -314,7 +314,7 @@ pub const Runner = struct {
+         try r.stream.wait(p.join);
+     }
+ 
+-    fn dropForks(r: *Runner) void {
++    pub fn dropForks(r: *Runner) void {
+         if (r.l2pf) |p| p.open = false;
+         if (r.br) |b| b.open = false;
+         if (r.dfr) |d| d.open = false;
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index eeb4ff52..fcf683ad 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -80,7 +80,7 @@ pub const GpuSampler = struct {
+     }
+ 
+     /// The most segments one op_sample_many carries.
+-    pub const max_segments = 16;
++    pub const max_segments = 64;
+     const seg_words = 8;
+ 
+     /// Rank 0: several keyed segments of "w.logits" in one call (op 13 first), each choosing from the one gather.
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..46024a9c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -118,7 +118,7 @@ pub const Served = struct {
+         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
+         const knobs = calib_env.Knobs.fromEnv();
+         const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
+-        var cal = try calib_env.load(gpa, io, knobs, want, 64);
++        var cal = try calib_env.load(gpa, io, knobs, want, 128);
+         defer if (cal.path) |p| gpa.free(p);
+         if (cal.source == .measure) {
+             errdefer cal.costs.deinit(gpa);
+@@ -152,7 +152,7 @@ pub const Served = struct {
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 128), 16, 15);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+@@ -249,6 +249,12 @@ pub const Served = struct {
+             "TF_DSV41_EXPERT_TOPP",
+             "TF_DSV41_DS_EXPERT_TOPP",
+             "TF_DSV41_DS_EXPERT_TOPP_MODE",
++            "TF_DSV41_OEA_CAP_PROFILE",
++            "TF_DSV41_OEA_MIN_T",
++            "TF_DSV41_OEA_MAX_T",
++            "TF_DSV41_OEA_PRUNE",
++            "TF_DSV41_ROWS_CAP",
++            "TF_DSV41_GRAPH_ROWS_MAX",
+             "TF_DSV41_X3LD_EPI",
+             "TF_DSV41_X3LD_EPI_PD",
+             "TF_DSV41_X3LD_EPI_SPLIT",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index f10ad304..3e43c9da 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -70,6 +70,33 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.ds_l2pf_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_L2PF_MASK", 8));
+     f.opts.ds_expert_topp = try @import("sys").environment.read(?f64, "TF_DSV41_DS_EXPERT_TOPP", null);
+     f.opts.ds_expert_topp_mode = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_EXPERT_TOPP_MODE", 1));
++    f.opts.oea_min_t = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_OEA_MIN_T", 16));
++    f.opts.oea_max_t = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_OEA_MAX_T", 64));
++    f.opts.oea_prune = try @import("sys").environment.read(bool, "TF_DSV41_OEA_PRUNE", false);
++    if (env("TF_DSV41_OEA_CAP_PROFILE")) |raw| {
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (trimmed.len > 0) {
++            var it = std.mem.splitScalar(u8, trimmed, ',');
++            var count: u8 = 0;
++            var sum: u64 = 0;
++            while (it.next()) |tok| {
++                const s = std.mem.trim(u8, tok, " \t");
++                if (s.len == 0) continue;
++                if (count >= 64) return error.BadKnob;
++                const val = std.fmt.parseInt(u16, s, 10) catch return error.BadKnob;
++                f.opts.oea_profile[count] = val;
++                sum += val;
++                count += 1;
++            }
++            f.opts.oea_len = count;
++            if (count > 0) {
++                const avg = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(count));
++                std.log.scoped(.dsv41).info("oea_cap: active layers={d} avg_U={d:.2} min_T={d} max_T={d} L0={d} Llast={d}", .{
++                    count, avg, f.opts.oea_min_t, f.opts.oea_max_t, f.opts.oea_profile[0], f.opts.oea_profile[count - 1],
++                });
++            }
++        }
++    }
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 8ab00fd4..67c68d28 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -42,7 +42,7 @@ pub const GpuTarget = struct {
+     /// structured output (grammar_gpu.zig, every rank): masked rows staged before their picks; null refuses them
+     grammar: ?*gg.Masks = null,
+     /// each slot's next first token's bits (`first_mask`, taken by its prefill / finish / tail); empty: none
+-    first_bits: [16][]const u32 = @splat(&.{}),
++    first_bits: [64][]const u32 = @splat(&.{}),
+     /// a tree window's masks (its rows') while the resolver runs its chains
+     tree_masks: []const u32 = &.{},
+     tree_rows: usize = 0,
+@@ -53,35 +53,35 @@ pub const GpuTarget = struct {
+     pass: ?iface.Pass = null,
+     ingest_window: u32 = 0,
+     /// each slot's next request's reply budget (`admit`, before its prefill): its pool admission's price
+-    max_new: [16]?u64 = @splat(null),
++    max_new: [64]?u64 = @splat(null),
+     /// the next `begin`'s admission as the round planner decided it (kv/sched.zig); null: priced at `begin`
+     admission: ?Planned = null,
+     /// each slot's last `prefill`'s resume point and miss account (`resumed` / `missed`, for the reply's cache stats)
+-    last_resumed: [16]u64 = @splat(0),
+-    last_miss: [16]?@import("kv").sessions.store.Miss = @splat(null),
++    last_resumed: [64]u64 = @splat(0),
++    last_miss: [64]?@import("kv").sessions.store.Miss = @splat(null),
+     /// releases wait for `settleReleases` (the rounds: after the next round's admissions are decided)
+     defer_release: bool = false,
+     /// TF_DSV41_ENGRAM_WARM=1 (`warm`): commit and draft-end Engram warms (every rank alike)
+     engram_warm: bool = false,
+-    releasing: [16]bool = @splat(false),
+-    abandoning: [16]bool = @splat(false),
++    releasing: [64]bool = @splat(false),
++    abandoning: [64]bool = @splat(false),
+     /// TF_DSV41_PIECE_RUNS: rounds whose pieces ran as one multi-segment run
+     piece_runs: u64 = 0,
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+-    replayed: [16]bool = @splat(false),
++    replayed: [64]bool = @splat(false),
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+-    slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++    slot_images: [64][]const lanes.stream.Image = @splat(&.{}),
+     /// Per-slot prompt cache key staged by `setKey` for the next prompt (borrowed until prefill starts).
+-    slot_keys: [16][]const u32 = @splat(&.{}),
++    slot_keys: [64][]const u32 = @splat(&.{}),
+     /// Per-slot cut hints staged by `setMarks` for the next prompt (borrowed until prefill returns; 0090).
+-    slot_marks: [16]iface.Marks = @splat(.{}),
++    slot_marks: [64]iface.Marks = @splat(.{}),
+     /// TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the request's message cuts (kv/marks.zig); off: one, as before
+     session_marks: bool = false,
+     /// marks saved (the extra snapshots), for the log line
+     marks_saved: u64 = 0,
+     /// Per-slot prompt in pieces (`begin` to `finish`, `tail` or release): its model rows, session key and vision rows.
+-    slot_media: [16]Media = @splat(.{}),
++    slot_media: [64]Media = @splat(.{}),
+     /// the slot `begin` last planned marks for (sched_host.zig `began` hands them to the round planner)
+     begun: ?u32 = null,
+ 
+@@ -376,7 +376,7 @@ pub const GpuTarget = struct {
+                 // the keyed choice after the prompt's last row: the last row's greedy pick, or its sampled one
+                 try t.stageLast(@intCast(n - 1), bits);
+                 if (keyed) |s| choice[0] = try t.pickOne(@intCast(n - 1), s, draw) else {
+-                    var rows: [64]u32 = undefined;
++                    var rows: [128]u32 = undefined;
+                     try t.f.greedy(rows[0..n]);
+                     choice[0] = rows[n - 1];
+                 }
+@@ -563,32 +563,51 @@ pub const GpuTarget = struct {
+         const marked = for (list) |q| {
+             if (q.slot < t.slot_media.len and (t.slot_media[q.slot].plan.crosses(q.start, q.end) or t.slot_media[q.slot].plan.reads(q.start, q.end))) break true;
+         } else false;
+-        if (!marked and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+-            var segs: [16]pf.MultiSeg = undefined;
+-            for (list, segs[0..list.len]) |q, *seg| {
+-                // an image prompt's model rows: a segment with image rows is not runnable (image_opts.textOnly)
+-                const ids = t.modelOf(q.slot, q.ids);
+-                if (q.start >= q.end or q.end + 1 > ids.len) return error.NotAChain;
+-                seg.* = .{ .slot = q.slot, .start = q.start, .ids = ids[q.start..q.end] };
+-            }
+-            if (try pf.runnable(t.f, segs[0..list.len])) {
+-                try t.onSlot(list[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
+-                try t.f.prefillMulti(segs[0..list.len]);
+-                t.piece_runs += 1;
+-                if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
+-                // the session save after the round's prefill, a piece at a time
+-                // (a piece ending at a mark snapshots as one ending at the save point)
+-                for (list) |q| {
+-                    const plan = &t.slot_media[q.slot].plan;
+-                    const at_mark = plan.markAt(q.end);
+-                    if (!(q.save or at_mark) or q.end < ced.session_min or !plan.keeps(q.end)) continue;
+-                    const ss = t.sessions orelse continue;
+-                    try t.onSlot(q.slot);
+-                    _ = try ss.savePrompt();
+-                    if (at_mark and !q.save) t.noteMark(q.slot, q.end);
++        if (!marked and list.len > 1 and list.len <= 64 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++            const max_rows: usize = @intCast(t.f.opts.prefill_rows);
++            var start_i: usize = 0;
++            while (start_i < list.len) {
++                var end_i: usize = start_i;
++                var total_rows: usize = 0;
++                while (end_i < list.len) : (end_i += 1) {
++                    const q = list[end_i];
++                    const n_rows: usize = @intCast(q.end - q.start);
++                    if (end_i > start_i and total_rows + n_rows > max_rows) break;
++                    total_rows += n_rows;
+                 }
+-                return;
++                const sub = list[start_i..end_i];
++                var ran_multi = false;
++                if (sub.len > 1) {
++                    var segs: [64]pf.MultiSeg = undefined;
++                    for (sub, segs[0..sub.len]) |q, *seg| {
++                        // an image prompt's model rows: a segment with image rows is not runnable (image_opts.textOnly)
++                        const ids = t.modelOf(q.slot, q.ids);
++                        if (q.start >= q.end or q.end + 1 > ids.len) return error.NotAChain;
++                        seg.* = .{ .slot = q.slot, .start = q.start, .ids = ids[q.start..q.end] };
++                    }
++                    if (try pf.runnable(t.f, segs[0..sub.len])) {
++                        try t.onSlot(sub[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
++                        try t.f.prefillMulti(segs[0..sub.len]);
++                        t.piece_runs += 1;
++                        if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, sub.len });
++                        for (sub) |q| {
++                            const plan = &t.slot_media[q.slot].plan;
++                            const at_mark = plan.markAt(q.end);
++                            if (!(q.save or at_mark) or q.end < ced.session_min or !plan.keeps(q.end)) continue;
++                            const ss = t.sessions orelse continue;
++                            try t.onSlot(q.slot);
++                            _ = try ss.savePrompt();
++                            if (at_mark and !q.save) t.noteMark(q.slot, q.end);
++                        }
++                        ran_multi = true;
++                    }
++                }
++                if (!ran_multi) {
++                    for (sub) |q| try piece(p, q.slot, q.ids, q.start, q.end, q.save);
++                }
++                start_i = end_i;
+             }
++            return;
+         }
+         for (list) |q| try piece(p, q.slot, q.ids, q.start, q.end, q.save);
+     }
+@@ -711,7 +730,7 @@ pub const GpuTarget = struct {
+     fn replays(p: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+         const t = self_(p);
+         if (list.len < 2 or pf.state(t.f).mode != .replay or t.f.pf_switch == null) return;
+-        var segs: [16]pf.MultiSeg = undefined;
++        var segs: [64]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+             // an image prompt's model rows: a tail with image rows is not runnable (checked independently of f.images)
+@@ -726,9 +745,9 @@ pub const GpuTarget = struct {
+         }
+         if (n < 2 or !try pf.replayRunnable(t.f, segs[0..n])) return;
+         try t.onSlot(segs[0].slot); // the slots' pending windows kept (every rank), as each `finish` does
+-        var slots: [16]u32 = undefined;
++        var slots: [64]u32 = undefined;
+         for (segs[0..n], slots[0..n]) |seg, *x| x.* = seg.slot;
+-        var out: [16]pf.Replayed = undefined;
++        var out: [64]pf.Replayed = undefined;
+         try t.f.replayMulti(slots[0..n], &out);
+         for (out[0..n]) |o| {
+             t.replayed[o.slot] = true;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 39d8151f..63bf434d 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -130,7 +130,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_DEPTH_JOINT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "false", "1", "on", "true", "2" }, .word_values = &.{ 0, 0, 0, 1, 1, 1, 2 }, .fold = true, .trim = " \t\r\n", .forms = "0 or off or false or 1 or on or true or 2" },
+             .{ .name = "TF_DSV41_DEPTH_FAIR", .scope = .dsv41, .kind = .real, .max = 4, .trim = " \t\r\n", .forms = "a finite number from 0 to 4 (default existing fair term)" },
+             .{ .name = "TF_DSV41_DEPTH_HOST_MS", .scope = .dsv41, .kind = .real, .max = 100, .trim = " \t\r\n", .forms = "a finite number from 0 to 100 (default existing host term)" },
+-            .{ .name = "TF_DSV41_DRAFT_PLAIN_STREAMS", .scope = .dsv41, .kind = .size, .max = 16, .trim = " \t\r\n", .forms = "a whole count 0..16 (default 0)" },
++            .{ .name = "TF_DSV41_DRAFT_PLAIN_STREAMS", .scope = .dsv41, .kind = .size, .max = 64, .trim = " \t\r\n", .forms = "a whole count 0..64 (default 0)" },
+             .{ .name = "TF_DSV41_LOOKUP_MIN", .scope = .dsv41, .kind = .u64, .min = 1, .max = 64, .trim = " ", .empty_default_only = true, .forms = "a whole count 1..64 (default 4)" },
+             .{ .name = "TF_DSV41_MAX_ROWS", .scope = .dsv41, .kind = .u64, .min = 2, .max = 16, .trim = " ", .empty_default_only = true, .forms = "a whole count 2..16 (default 16)" },
+             .{ .name = "TF_DSV41_TREE", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 2, 3, 4 }, .trim = " \t", .forms = "a whole count 0 / 2 / 3 / 4 (default 0)" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8ec73002..c8b3afad 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -106,7 +106,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+     .{ .name = "TF_DSV41_CONTEXT", .scope = .dsv41, .kind = .u64, .min = 1, .max = std.math.maxInt(i64), .forms = "a whole position count from 1 to 9223372036854775807" },
+-    .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole slot count from 1 to 16" },
++    .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 64, .forms = "a whole slot count from 1 to 64" },
+     .{ .name = "TF_DSV41_NUCLEUS", .scope = .dsv41, .kind = .u32, .forms = "a whole candidate count from 0 to 4294967295 (0 disables the nucleus)" },
+     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+@@ -125,6 +125,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_EXPERT_TOPP", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
++    .{ .name = "TF_DSV41_OEA_CAP_PROFILE", .scope = .dsv41, .kind = .path, .trim = " \t", .forms = "comma-separated per-layer convex OEA-Cap budgets (e.g. 72,72,56,...; unset = off)" },
++    .{ .name = "TF_DSV41_OEA_MIN_T", .scope = .dsv41, .kind = .u32, .min = 1, .max = 512, .forms = "minimum decode window rows n to activate OEA-Cap (default 16; C1 untouched)" },
++    .{ .name = "TF_DSV41_OEA_MAX_T", .scope = .dsv41, .kind = .u32, .min = 1, .max = 512, .forms = "maximum decode window rows n to activate OEA-Cap (default 64)" },
++    .{ .name = "TF_DSV41_OEA_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 folds EXPERT_TOPP prune after OEA-Cap inside dsv41_rg_oea_cap; default 0)" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
+     .{ .name = "TF_DSV41_FLOOR_GIB", .scope = .dsv41, .kind = .positive_real, .trim = " ", .forms = "a finite GiB amount greater than 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_CHUNK_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+@@ -138,7 +142,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+-    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48 or 64" },
++    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 96, 128 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 96 or 128" },
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
