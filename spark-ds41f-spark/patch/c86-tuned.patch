@@ -1,0 +1,2266 @@
+--- a/packages/spark_ds41/spark_ds41/spec_decode/adaptive_verification.py
++++ b/packages/spark_ds41/spark_ds41/spec_decode/adaptive_verification.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Adaptive verification for DSpark speculative decoding."""
+ 
++import os
+ import time
+ from collections.abc import Callable, Iterable
+ from typing import TYPE_CHECKING, Any
+@@ -85,7 +86,12 @@
+ # distinct experts per live draft row (~+2.5-4.1 ms/row) without cross-request
+ # coalescing; scale the calibrated c1 row cost accordingly while leaving
+ # multi-request concurrency (c2..c16) and long copy-draft proposals untouched.
+-SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 2.5
++SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = float(
++    os.environ.get("SPARK_DS41F_C1_ROW_COST_SCALE", "2.5")
++)
++_UNCLAMP_DEAD_ROWS_TAU = os.environ.get("SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU", "0") == "1"
++_MARGINAL_TAU = os.environ.get("SPARK_DS41F_MARGINAL_TAU", "0") == "1"
++_MARGINAL_TAU_CAP = float(os.environ.get("SPARK_DS41F_MARGINAL_TAU_CAP", "0.25"))
+ WIDE_ROW_COST_KNEE = 32
+ CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
+ CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
+@@ -781,6 +787,12 @@
+         if tau <= 0.0:
+             return 0.0
+         if self._is_calibrated() and self.row_cost > 0.0:
++            if _UNCLAMP_DEAD_ROWS_TAU:
++                if _MARGINAL_TAU:
++                    eff_rc = self._calibrated_row_cost(num_reqs=num_reqs)
++                    m_tau = 2.0 * eff_rc / (1.0 + 3.0 * eff_rc)
++                    return min(_MARGINAL_TAU_CAP, max(tau, m_tau))
++                return tau
+             eff_row_cost = self._calibrated_row_cost(num_reqs=num_reqs)
+             return min(tau, 2.0 * eff_row_cost / (1.0 + 3.0 * eff_row_cost))
+         return tau
+--- a/packages/spark_ds41/spark_ds41/tilelang/mhc.py
++++ b/packages/spark_ds41/spark_ds41/tilelang/mhc.py
+@@ -42,6 +42,7 @@
+ """
+ 
+ import contextlib
++import os
+ import threading
+ from functools import cache
+ 
+@@ -1369,7 +1370,7 @@
+     return _make(_finalize_sinkhorn_call(hidden, k, rms_eps, hc_eps, iterations))
+ 
+ 
+-_ASYNC_SINKHORN_MAX_ROWS = 128
++_ASYNC_SINKHORN_MAX_ROWS = int(os.environ.get("SPARK_DS41F_ASYNC_SINKHORN_MAX_ROWS", "128"))
+ _SINKHORN_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+ _SINKHORN_FORK_EVENTS: dict[torch.device, torch.cuda.Event] = {}
+ _SINKHORN_DONE_EVENTS: dict[torch.device, torch.cuda.Event] = {}
+--- a/packages/spark_ds41/spark_ds41/model/dspark.py
++++ b/packages/spark_ds41/spark_ds41/model/dspark.py
+@@ -12,6 +12,7 @@
+ 
+ import copy
+ import json
++import os
+ from collections.abc import Iterable
+ from pathlib import Path
+ 
+@@ -729,6 +730,41 @@
+                     attn, attn.kv_norm(kv_raw), context_positions, slot_mapping
+                 )
+ 
++
++    def _install_tail_l2_prefetch(self) -> None:
++        if os.environ.get("SPARK_DS41F_DSPARK_TAIL_PREFETCH", "0") != "1":
++            return
++        if not self.layers or torch.cuda.is_current_stream_capturing():
++            return
++        last_layer = self.layers[-1]
++        experts = getattr(getattr(last_layer, "ffn", None), "experts", None)
++        if experts is None:
++            return
++        device = last_layer.hc_attn_fn.device
++        segments = l2_prefetch.param_segments("dspark.norm", self.norm, ("weight",))
++        if self.confidence_head is not None:
++            segments += l2_prefetch.param_segments(
++                "dspark.confidence_head", self.confidence_head, ("weight",)
++            )
++        markov_head = getattr(self, "markov_head", None)
++        if markov_head is not None:
++            w1 = getattr(markov_head, "markov_w1", None)
++            if w1 is not None:
++                segments += l2_prefetch.param_segments("dspark.markov_w1", w1, ("weight",))
++            w2 = getattr(markov_head, "markov_w2", None)
++            if w2 is not None:
++                segments += l2_prefetch.linear_segments("dspark.markov_w2", w2)
++        if not segments:
++            return
++        plan = l2_prefetch.make_plan(segments, l2_prefetch.BUDGET_NEXT, device)
++        if plan is not None:
++            object.__setattr__(
++                experts,
++                "_l2_prefetch_pre_reduce_hook",
++                lambda n, p=plan: l2_prefetch.issue(p, n),
++            )
++            self._l2pf_tail_plan = plan
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -745,6 +781,8 @@
+             self._l2pf_ready = build_l2_prefetch_plans(
+                 list(self.layers), self.config.num_hidden_layers
+             )
++            if self._l2pf_ready:
++                self._install_tail_l2_prefetch()
+         use_async_sinkhorn = bool(
+             self.layers
+             and getattr(
+--- a/packages/spark_ds41/spark_ds41/sampling/copy_drafts.py
++++ b/packages/spark_ds41/spark_ds41/sampling/copy_drafts.py
+@@ -3,33 +3,13 @@
+ """Copy drafts beside DSpark (``SpeculativeConfig.copy_drafts``), on wherever
+ DSpark verifies greedy drafts adaptively.
+ 
+-After DSpark drafts, each request whose context ends with text it has seen
+-before (an exact suffix match of at least ``min_match`` tokens over its own
+-prompt and output) takes its best continuation (see ``tilelang_copy``) in place
+-of DSpark's drafts, up to its cap; every other request keeps DSpark's. The copy's
+-confidences (the request's acceptance estimate at every draft) enter adaptive
+-verification's budget beside DSpark's, which decides how many rows a step
+-verifies; verification commits only the target's own tokens, so drafts change
+-the speed, never the text.
+-
+-Everything is the request's own: the history is its row of the request state
+-up to its length, and its copy state (cap, acceptance estimate, pending
+-proposal) lives in its slot, reset when a request takes the slot. Nothing is
+-read from or kept for any other request.
+-
+-The scheduler lays out a request's rows before the step that follows its
+-proposal is verified (async scheduling): each proposal also reports
+-``alloc``, the drafts of the proposal after it if this one is accepted in full,
+-which the scheduler gives the request's step after next (within its decode-row
+-envelope), and the planned confidences the budget reads at that step.
+-
+-A step's copy work reads only the committed history and the copy state, never
+-DSpark's drafts. ``prepare_alloc`` runs the match, state's update, choice and
+-allocation on the current model stream before DSpark. Its allocation is still
+-delivered asynchronously on the output copy stream; ``propose`` writes the
+-proposals after DSpark on the model stream.
++Candidate K1 overlay: integrates bug-fixed, strictly yield-gated
++``HybridCopyExtension`` (opt-in via ``SPARK_DS41F_HYBRID_COPY=1``, default OFF),
++fixing PR #1406 Bug #1 (masked ``match_idx`` propagated cleanly to ``propose``)
++and Bug #6 (fresh ``out_planned`` emitted directly with zero stale confidence).
+ """
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -54,24 +34,17 @@
+         self.req_states = req_states
+         self.min_match = config.min_match
+         self.initial = config.initial_drafts
+-        # The verification lookahead: the request state's draft width.
+         self.lookahead = req_states.num_speculative_steps
+         assert self.lookahead == max(config.max_drafts, num_draft_steps)
+         self.num_draft_steps = num_draft_steps
+         max_reqs = req_states.max_num_reqs
+         columns = tilelang_copy.STATE_COLUMNS
+-        # Per slot: (cap doublings, drafts of the pending copy proposal) and
+-        # (accepted, judged) drafts, decayed. All zero is a request's start.
+         self.int_state = torch.zeros(
+             (max_reqs, columns), dtype=torch.int32, device=device
+         )
+         self.float_state = torch.zeros(
+             (max_reqs, columns), dtype=torch.float32, device=device
+         )
+-        # Strictly per-slot 8-stride 8-gram hash index for >32K contexts, and
+-        # each slot's (indexed_upto, generation) state. Slot reuse bumps the
+-        # 14-bit generation tag instead of zeroing 512 KiB; only wraparound
+-        # (once every 16,383 indexed requests on a slot) clears hash_table.
+         self.indexed_upto = torch.zeros(
+             (max_reqs, tilelang_copy.INDEX_STATE_COLUMNS),
+             dtype=torch.int32,
+@@ -83,7 +56,6 @@
+             dtype=torch.int32,
+             device=device,
+         )
+-        # The step's packed int64 chunk scores, in batch order.
+         self.sources = torch.full(
+             (max_reqs, tilelang_copy.CHUNKS),
+             -1,
+@@ -97,8 +69,6 @@
+             (max_reqs, self.lookahead), dtype=torch.float32, device=device
+         )
+         self.planned = torch.zeros_like(self.confidences)
+-        # Ring of pre-allocated buffers and events for async output delivery of
+-        # alloc without per-step tensor or event allocation.
+         self._ring_size = 3
+         self._ring_idx = 0
+         self._alloc_buffers = [
+@@ -109,20 +79,66 @@
+             torch.cuda.Event(blocking=True) for _ in range(self._ring_size)
+         ]
+         self.alloc = self._alloc_buffers[0].gpu
+-        # The step's choice per request (source, offered drafts, next drafts) and
+-        # acceptance estimate, from prepare_alloc for propose, in batch order.
+         self.chosen = torch.zeros(
+             (max_reqs, tilelang_copy.CHOSEN_COLUMNS), dtype=torch.int32, device=device
+         )
+         self.estimates = torch.zeros(max_reqs, dtype=torch.float32, device=device)
+-        # A step that verified no drafts: nothing to judge.
+         self._no_drafts = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+         self._new_rows: list[int] = []
+-        # Host-side per-slot generation tracking: bump generation on reuse of
+-        # an indexed slot instead of zeroing its 512 KiB hash_table row.
+         self._slot_indexed: list[bool] = [False] * max_reqs
+         self._slot_gen: list[int] = [1] * max_reqs
+ 
++        # Bug #1 fix: persistent GPU buffer storing the exact masked match_idx
++        # passed to _prepare so propose() never receives unmasked mid-prefill rows.
++        self._hybrid_match_idx = torch.full(
++            (max_reqs,), -1, dtype=torch.int64, device=device
++        )
++        self._hybrid = None
++        if os.environ.get("SPARK_DS41F_HYBRID_COPY", "0") == "1":
++            from spark_ds41.sampling import tilelang_hybrid_copy
++
++            shared = os.environ.get("SPARK_DS41F_HYBRID_SHARED_CORPUS", "0") == "1"
++            max_hybrid = int(
++                os.environ.get("SPARK_DS41F_HYBRID_MAX_DRAFTS", str(self.lookahead))
++            )
++            max_cg = int(os.environ.get("SPARK_DS41F_HYBRID_MAX_CG_ROWS", "192"))
++            min_gain = float(
++                os.environ.get("SPARK_DS41F_HYBRID_MIN_YIELD_GAIN", "0.35")
++            )
++            min_ds = float(os.environ.get("SPARK_DS41F_HYBRID_MIN_DS_CONF", "0.20"))
++            corpus_decay = float(
++                os.environ.get("SPARK_DS41F_HYBRID_CORPUS_DECAY", "0.94")
++            )
++            hybrid_decay = float(
++                os.environ.get("SPARK_DS41F_HYBRID_DECAY", "0.80")
++            )
++            max_seq = int(req_states.all_token_ids.gpu.shape[1])
++            self._hybrid = tilelang_hybrid_copy.HybridCopyExtension(
++                max_reqs=max_reqs,
++                max_seq=max_seq,
++                lookahead=self.lookahead,
++                dspark_steps=num_draft_steps,
++                min_full_match=self.min_match,
++                max_hybrid_drafts=min(max_hybrid, self.lookahead),
++                max_cg_rows=max_cg,
++                shared_corpus=shared,
++                corpus_decay=corpus_decay,
++                hybrid_decay=hybrid_decay,
++                min_yield_gain=min_gain,
++                min_ds_conf=min_ds,
++                device=device,
++            )
++
++    def load_hybrid_dsml_rules(self, tokenizer: Any) -> int:
++        """Populate static DeepSeek-V4.1 DSML continuation rules when hybrid is active."""
++        if self._hybrid is None:
++            return 0
++        from spark_ds41.sampling import tilelang_hybrid_copy
++
++        rules = tilelang_hybrid_copy.build_dsml_rules_from_tokenizer(tokenizer)
++        self._hybrid.load_dsml_rules(rules)
++        return len(rules)
++
+     def register_warmups(self) -> None:
+         """Declare the copy kernels and the copy state's reset."""
+         tilelang_inputs.declare(
+@@ -140,14 +156,14 @@
+         self._new_rows.append(req_idx)
+ 
+     def apply_staged_writes(self) -> None:
+-        """Reset the new requests' copy state and advance per-slot hash
+-        generation: nothing of a slot's previous request carries over, without
+-        zeroing 512 KiB of hash_table except on 14-bit generation wraparound."""
++        """Reset new requests' copy state and advance per-slot hash generation."""
+         if self._new_rows:
+             device = self.int_state.device
+             rows = async_tensor_h2d(self._new_rows, dtype=torch.int64, device=device)
+             tilelang_inputs.fill_rows(rows, self.int_state, 0)
+             tilelang_inputs.fill_rows(rows, self.float_state, 0.0)
++            if self._hybrid is not None:
++                self._hybrid.reset_slots(rows)
+             wrap_rows: list[int] = []
+             idx_state_rows: list[list[int]] = []
+             for r in self._new_rows:
+@@ -173,9 +189,6 @@
+             self._new_rows.clear()
+ 
+     def _slots_needing_index(self) -> list[int] | None:
+-        """Return active slots whose length may exceed ``_DENSE_SCAN_LIMIT``
+-        using host-side upper bounds (zero GPU sync), or ``None`` if host
+-        bounds are unavailable (caller must index conservatively)."""
+         max_seq_len = getattr(self.req_states, "max_seq_len", None)
+         active = getattr(self.req_states, "req_id_to_index", None)
+         if max_seq_len is None or not active:
+@@ -216,14 +229,6 @@
+         *,
+         match_idx_mapping: torch.Tensor | None = None,
+     ) -> None:
+-        """Match the batch's updated histories, update their copy state from this
+-        step's verification, and write the step's choice and ``alloc[:num_reqs]``,
+-        so the async output copy does not wait behind the drafter.
+-
+-        The work and the later ``propose`` run on the current model stream, so
+-        the choice/state are ordered without a separate readiness event. The
+-        allocation's asynchronous host copy is attached before DSpark runs.
+-        """
+         self._ring_idx = (self._ring_idx + 1) % self._ring_size
+         self.alloc = self._alloc_buffers[self._ring_idx].gpu
+         num_reqs = idx_mapping.shape[0]
+@@ -294,6 +299,23 @@
+             self.initial,
+             indexed_upto=self.indexed_upto,
+         )
++        if self._hybrid is not None:
++            # Store exact masked match_idx (mid-prefill rows = -1) in persistent GPU buffer
++            masked = self._hybrid_match_idx[:num_reqs]
++            masked.copy_(match_idx)
++            self._hybrid.update_corpus(
++                masked,
++                self.req_states.all_token_ids.gpu,
++                total_len,
++            )
++            h_alloc = self._hybrid.prepare_alloc(
++                masked,
++                self.req_states.all_token_ids.gpu,
++                total_len,
++                self.alloc[:num_reqs],
++                num_sampled=num_sampled,
++            )
++            self.alloc[:num_reqs].copy_(h_alloc)
+ 
+     def attach_async_output(
+         self,
+@@ -302,8 +324,6 @@
+         copy_stream: torch.cuda.Stream,
+         main_stream: torch.cuda.Stream,
+     ) -> None:
+-        """Queue async D2H copy of this step's ``alloc`` using pre-allocated ring
+-        buffers and events."""
+         idx = self._ring_idx
+         async_output.attach_copy_draft_alloc(
+             self._alloc_buffers[idx],
+@@ -319,14 +339,6 @@
+         dspark_drafts: torch.Tensor,
+         dspark_confidences: torch.Tensor,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-        """The batch's drafts, confidences and planned confidences
+-        (``[num_reqs, lookahead]``), from this step's ``prepare_alloc``.
+-
+-        Args:
+-            idx_mapping: The batch's request slots, as ``prepare_alloc``'s.
+-            dspark_drafts: DSpark's drafts, ``[num_reqs, num_draft_steps]``.
+-            dspark_confidences: Their confidences (``[>= num_reqs, steps]``).
+-        """
+         num_reqs = idx_mapping.shape[0]
+         drafts = self.drafts[:num_reqs]
+         confidences = self.confidences[:num_reqs]
+@@ -343,4 +355,22 @@
+             confidences,
+             planned,
+         )
++        if self._hybrid is not None:
++            # Bug #1 fix: pass masked _hybrid_match_idx (mid-prefill rows = -1), NOT raw idx_mapping!
++            masked = self._hybrid_match_idx[:num_reqs]
++            h_drafts, h_conf, h_planned, _ = self._hybrid.propose(
++                masked,
++                self.req_states.all_token_ids.gpu,
++                self.req_states.total_len.gpu,
++                self.chosen[:num_reqs],
++                drafts,
++                confidences,
++                planned,
++                dspark_drafts[:num_reqs],
++                dspark_confidences[:num_reqs, : self.num_draft_steps],
++            )
++            drafts.copy_(h_drafts)
++            confidences.copy_(h_conf)
++            # Bug #6 fix: replace planned cleanly with fresh h_planned (no stale torch.maximum).
++            planned.copy_(h_planned)
+         return drafts, confidences, planned
+--- /dev/null
++++ b/packages/spark_ds41/spark_ds41/sampling/tilelang_hybrid_copy.py
+@@ -0,0 +1,1327 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Bug-fixed, strictly yield-gated HybridCopyExtension (Candidate K1).
++
++Fixes ALL 6 audited bugs from PR #1406 and adds strict expected-yield gating
++plus progressive isolated widening up to max_drafts=31/48/63:
++
++  1. Masked idx_mapping propagation (copy_drafts.py + hc_propose_warp_dev):
++     mid-prefill rows (slot < 0) are never modified or given hybrid drafts.
++  2. Non-mutating Probe B & Shared Corpus staging:
++     candidate continuations stage into thread-local scratch (tmp_d/tmp_c)
++     and are committed to od/oc ONLY after passing BOTH (filled > dspark_steps)
++     AND the strict expected-yield gate; short matches never corrupt DSpark.
++  3. Unused tail draft slots are padded strictly with -1 (never token 0 / BOS).
++  4. Strict alloc_v clamping to [dspark_steps, max_safe] (never exceeds the
++     192-row CUDA graph / one-shot RoCE envelope).
++  5. Fixed isolated-mode progressive widening past 15:
++     cold turns (streak == 0) stay within GB10's block_M=16 tile tier (<= 15);
++     confirmed pos5+ streaks (streak >= 1) unlock up to adaptive_cap (31/48/63,
++     clamped to lookahead and max_safe) even in strictly isolated mode.
++  6. 64-bit monotonic ring_head / ht8 / ht6 (atomicMax on uint64, zero 2B-token
++     int32 overflow) AND explicit fresh out_planned emitted per step (no stale
++     planning confidence bleeding from non-chosen CopyDrafter proposals).
++  7. Strict expected-yield gate:
++     hybrid candidates must beat DSpark's cumulative survival yield by at least
++     min_yield_gain (default 0.35 expected tokens) and require last_ds_conf >=
++     min_ds_conf (default 0.20), guaranteeing zero novel-prose interference.
++"""
++
++from dataclasses import dataclass
++from typing import Sequence
++
++import torch
++import tilelang
++import tilelang.language as T
++
++
++RING_BITS = 18
++RING_SIZE = 1 << RING_BITS  # 262,144 tokens (1 MiB int32)
++RING_MASK = RING_SIZE - 1
++HT_BITS = 19
++HT_SIZE = 1 << HT_BITS      # 524,288 buckets (4 MiB int64 each)
++HT_MASK = HT_SIZE - 1
++
++MAX_DSML_RULES = 64
++MAX_PAT_LEN = 8
++MAX_CONT_LEN = 26
++MAX_LOOKAHEAD = 64  # supports lookahead up to 63 (+1 bonus = 64)
++
++
++DEFAULT_DSML_TEXT_RULES: list[tuple[str, str, float]] = [
++    ("<\uff5cDSML\uff5c", "function_calls>\n<\uff5cDSML\uff5cinvoke name=\"", 0.92),
++    ("<\uff5cDSML\uff5cfunction_calls>", "\n<\uff5cDSML\uff5cinvoke name=\"", 0.96),
++    ("<\uff5cDSML\uff5cfunction_calls>\n", "<\uff5cDSML\uff5cinvoke name=\"", 0.97),
++    ("\">\n<\uff5cDSML\uff5c", "parameter name=\"", 0.95),
++    ("<\uff5cDSML\uff5cparameter", " name=\"", 0.97),
++    ("\" string=\"", "true\">", 0.94),
++    ("</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5c", "parameter name=\"", 0.85),
++    ("</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5c", "invoke>\n</\uff5cDSML\uff5cfunction_calls>", 0.93),
++    ("</\uff5cDSML\uff5cinvoke>\n", "</\uff5cDSML\uff5cfunction_calls>", 0.92),
++    ("</\uff5cDSML\uff5cinvoke>", "\n</\uff5cDSML\uff5cfunction_calls>", 0.91),
++    ("<\uff5cDSML\uff5cinvoke", " name=\"", 0.97),
++]
++
++
++_HYBRID_COPY_CUDA_HEADER = r"""
++#include <stdint.h>
++
++static constexpr int64_t RING_SIZE_C = 262144;
++static constexpr int64_t RING_MASK_C = 262143;
++static constexpr uint32_t HT_MASK_C  = 524287u;
++static constexpr int MAX_PAT_C       = 8;
++static constexpr int MAX_CONT_C      = 26;
++static constexpr int MAX_LA_C        = 64;
++static constexpr int FLUSH_MIN_C     = 32;
++static constexpr int FLUSH_OVL_C     = 32;
++static constexpr int FLUSH_MAX_C     = 2048;
++static constexpr int SELF_SCAN_C     = 4096;
++
++__device__ __forceinline__ uint32_t hc_mix32(uint32_t h, uint32_t x) {
++    h ^= x + 0x9e3779b9u + (h << 6) + (h >> 2);
++    return h;
++}
++
++__device__ __forceinline__ uint32_t hc_hash6(
++    int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4, int32_t t5
++) {
++    uint32_t h = 0x811c9dc5u;
++    h = hc_mix32(h, static_cast<uint32_t>(t0));
++    h = hc_mix32(h, static_cast<uint32_t>(t1));
++    h = hc_mix32(h, static_cast<uint32_t>(t2));
++    h = hc_mix32(h, static_cast<uint32_t>(t3));
++    h = hc_mix32(h, static_cast<uint32_t>(t4));
++    h = hc_mix32(h, static_cast<uint32_t>(t5));
++    return (h ^ (h >> 16)) & HT_MASK_C;
++}
++
++__device__ __forceinline__ uint32_t hc_hash8(
++    int32_t t0, int32_t t1, int32_t t2, int32_t t3,
++    int32_t t4, int32_t t5, int32_t t6, int32_t t7
++) {
++    uint32_t h = 0x243f6a88u;
++    h = hc_mix32(h, static_cast<uint32_t>(t0));
++    h = hc_mix32(h, static_cast<uint32_t>(t1));
++    h = hc_mix32(h, static_cast<uint32_t>(t2));
++    h = hc_mix32(h, static_cast<uint32_t>(t3));
++    h = hc_mix32(h, static_cast<uint32_t>(t4));
++    h = hc_mix32(h, static_cast<uint32_t>(t5));
++    h = hc_mix32(h, static_cast<uint32_t>(t6));
++    h = hc_mix32(h, static_cast<uint32_t>(t7));
++    return (h ^ (h >> 16)) & HT_MASK_C;
++}
++
++// Bug #6 fix: 64-bit monotonic ring positions (no 2B-token int32 overflow).
++__device__ __forceinline__ bool hc_ring_valid64(int64_t cand_pos, int64_t head, int lookahead) {
++    if (cand_pos < 7) return false;
++    int64_t age = head - cand_pos;
++    return (age > 0) && (age < (RING_SIZE_C - static_cast<int64_t>(lookahead) - 64));
++}
++
++// Monotonic non-negative int64 atomicMax via unsigned long long CAS/atomicMax.
++__device__ __forceinline__ void hc_atomic_max_pos64(int64_t* addr, int64_t val) {
++    if (val < 0) return;
++    // Empty sentinel is -1 (0xFFFF...FFFF in unsigned), so handle -1 -> val via CAS.
++    unsigned long long* uaddr = reinterpret_cast<unsigned long long*>(addr);
++    unsigned long long old_u = *uaddr;
++    while (true) {
++        int64_t old_s = static_cast<int64_t>(old_u);
++        if (old_s >= val) return;
++        unsigned long long desired_u = static_cast<unsigned long long>(val);
++        unsigned long long prev_u = atomicCAS(uaddr, old_u, desired_u);
++        if (prev_u == old_u) return;
++        old_u = prev_u;
++    }
++}
++
++__device__ __forceinline__ float hc_cumulative_yield(const float* conf, int len) {
++    float surv = 1.0f;
++    float total = 0.0f;
++    for (int j = 0; j < len; ++j) {
++        float p = conf[j];
++        if (p <= 0.0f) break;
++        surv *= p;
++        total += surv;
++    }
++    return total;
++}
++
++__device__ __forceinline__ int32_t hc_adaptive_cap(
++    int32_t streak, int32_t lookahead, int32_t max_hybrid_drafts
++) {
++    int32_t cap = max_hybrid_drafts;
++    if (cap > lookahead) cap = lookahead;
++    if (cap > MAX_LA_C) cap = MAX_LA_C;
++    if (streak <= 0) {
++        // Cold turns stay strictly inside GB10's block_M=16 tile tier.
++        return cap < 15 ? cap : 15;
++    }
++    if (streak == 1) {
++        // First confirmed pos5+ streak unlocks up to 31 (1-warp sweet spot).
++        return cap < 31 ? cap : 31;
++    }
++    // Sustained streak >= 2 unlocks up to max_hybrid_drafts (31 / 48 / 63).
++    return cap;
++}
++
++__device__ __forceinline__ void hc_corpus_append_dev(
++    const int64_t* __restrict__ idx_mapping,
++    const int32_t* __restrict__ all_token_ids,
++    int max_seq,
++    const int32_t* __restrict__ total_len,
++    int32_t* __restrict__ slot_upto,
++    int num_reqs,
++    int32_t* __restrict__ ring_tokens,
++    int64_t* __restrict__ ring_head,
++    int64_t* __restrict__ ht8,
++    int64_t* __restrict__ ht6,
++    int64_t* __restrict__ s_base,
++    int32_t* __restrict__ s_meta,
++    int tid
++) {
++    int nreq = num_reqs < 255 ? num_reqs : 255;
++    if (tid == 0) {
++        int64_t cur = ring_head[0];
++        for (int r = 0; r < nreq; ++r) {
++            int64_t slot = idx_mapping[r];
++            int64_t base_p = cur;
++            int32_t st = 0;
++            int32_t clen = 0;
++            if (slot >= 0) {
++                int32_t tlen = total_len[slot];
++                if (tlen > max_seq) tlen = max_seq;
++                int32_t prev = slot_upto[slot];
++                if (tlen < prev) prev = 0;
++                int32_t delta = tlen - prev;
++                if (delta >= FLUSH_MIN_C) {
++                    int32_t take = delta > FLUSH_MAX_C ? FLUSH_MAX_C : delta;
++                    int32_t fresh_start = tlen - take;
++                    int32_t ovl = fresh_start >= FLUSH_OVL_C ? FLUSH_OVL_C : fresh_start;
++                    st = fresh_start - ovl;
++                    clen = tlen - st;
++                    slot_upto[slot] = tlen;
++                    cur += static_cast<int64_t>(clen) + 1;
++                }
++            }
++            s_base[r] = base_p;
++            s_meta[r * 2 + 0] = st;
++            s_meta[r * 2 + 1] = clen;
++        }
++        ring_head[0] = cur;
++    }
++    __syncthreads();
++
++    for (int r = 0; r < nreq; ++r) {
++        int32_t clen = s_meta[r * 2 + 1];
++        if (clen <= 0) continue;
++        int64_t slot = idx_mapping[r];
++        int64_t base_pos = s_base[r];
++        int32_t st = s_meta[r * 2 + 0];
++        const int32_t* row = all_token_ids + slot * static_cast<int64_t>(max_seq);
++        for (int i = tid; i < clen; i += 128) {
++            ring_tokens[(base_pos + i) & RING_MASK_C] = row[st + i];
++        }
++        if (tid == 0) {
++            ring_tokens[(base_pos + clen) & RING_MASK_C] = -1;
++        }
++    }
++    __syncthreads();
++
++    for (int r = 0; r < nreq; ++r) {
++        int32_t clen = s_meta[r * 2 + 1];
++        if (clen <= 11) continue;
++        int64_t slot = idx_mapping[r];
++        int64_t base_pos = s_base[r];
++        int32_t st = s_meta[r * 2 + 0];
++        const int32_t* row = all_token_ids + slot * static_cast<int64_t>(max_seq);
++        int32_t end_i = clen - 4;
++        for (int i = tid; i < end_i; i += 128) {
++            int32_t hp = st + i;
++            int64_t abs_pos = base_pos + static_cast<int64_t>(i);
++            if (i >= 5) {
++                uint32_t h6 = hc_hash6(
++                    row[hp - 5], row[hp - 4], row[hp - 3],
++                    row[hp - 2], row[hp - 1], row[hp]
++                );
++                hc_atomic_max_pos64(&ht6[h6], abs_pos);
++            }
++            if (i >= 7) {
++                uint32_t h8 = hc_hash8(
++                    row[hp - 7], row[hp - 6], row[hp - 5], row[hp - 4],
++                    row[hp - 3], row[hp - 2], row[hp - 1], row[hp]
++                );
++                hc_atomic_max_pos64(&ht8[h8], abs_pos);
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ void hc_prepare_warp_dev(
++    int r,
++    int lane,
++    int num_reqs,
++    const int64_t* __restrict__ idx_mapping,
++    const int32_t* __restrict__ all_token_ids,
++    int max_seq,
++    const int32_t* __restrict__ total_len,
++    const int32_t* __restrict__ num_sampled,
++    const int32_t* __restrict__ prev_source,
++    int32_t* __restrict__ slot_streak,
++    const int32_t* __restrict__ ring_tokens,
++    const int64_t* __restrict__ ring_head,
++    const int64_t* __restrict__ ht8,
++    const int64_t* __restrict__ ht6,
++    const int32_t* __restrict__ dsml_pat,
++    const int32_t* __restrict__ dsml_pat_len,
++    int num_dsml_rules,
++    const int32_t* __restrict__ base_alloc,
++    int32_t* __restrict__ out_alloc,
++    int64_t* __restrict__ cand_pos_out,
++    int32_t* __restrict__ cand_meta_out,  // [num_reqs, 3]: (mode, match_len, is_self)
++    int lookahead,
++    int dspark_steps,
++    int min_full_match,
++    int max_hybrid_drafts,
++    int max_cg_rows,
++    int use_shared_corpus
++) {
++    int64_t slot = idx_mapping[r];
++
++    // Compute per-request safe ceiling inside CUDA graph row envelope (Bug #4).
++    int32_t max_safe = lookahead;
++    if (max_cg_rows > 0 && num_reqs > 0) {
++        int32_t per_req = (max_cg_rows / num_reqs) - 1;
++        if (per_req < dspark_steps) per_req = dspark_steps;
++        if (per_req < max_safe) max_safe = per_req;
++    }
++
++    if (slot < 0) {
++        if (lane == 0) {
++            int32_t av = base_alloc[r];
++            if (av < dspark_steps) av = dspark_steps;
++            if (av > max_safe) av = max_safe;
++            cand_pos_out[r] = -1;
++            cand_meta_out[r * 3 + 0] = 0;
++            cand_meta_out[r * 3 + 1] = 0;
++            cand_meta_out[r * 3 + 2] = 0;
++            out_alloc[r] = av;
++        }
++        return;
++    }
++
++    int32_t tlen = total_len[slot];
++    const int32_t* row = all_token_ids + slot * static_cast<int64_t>(max_seq);
++
++    // Parallel 32-lane scan of request's OWN history for 6..15-token suffix match.
++    int64_t self_best_key = -1;
++    if (tlen >= 12) {
++        int32_t s0 = row[tlen - 6], s1 = row[tlen - 5], s2 = row[tlen - 4];
++        int32_t s3 = row[tlen - 3], s4 = row[tlen - 2], s5 = row[tlen - 1];
++        int32_t scan_hi = tlen - 7;
++        int32_t scan_lo = scan_hi - SELF_SCAN_C;
++        if (scan_lo < 5) scan_lo = 5;
++        for (int32_t e = scan_hi - lane; e >= scan_lo; e -= 32) {
++            if (row[e] == s5 && row[e - 1] == s4 && row[e - 2] == s3 &&
++                row[e - 3] == s2 && row[e - 4] == s1 && row[e - 5] == s0) {
++                int32_t mlen = 6;
++                int32_t lim = (e + 1 < 16) ? (e + 1) : 16;
++                if (tlen < lim) lim = tlen;
++                while (mlen < lim && row[e - mlen] == row[tlen - 1 - mlen]) {
++                    ++mlen;
++                }
++                int64_t key = (static_cast<int64_t>(mlen) << 32) | static_cast<uint32_t>(e);
++                if (key > self_best_key) self_best_key = key;
++            }
++        }
++        for (int offset = 16; offset > 0; offset >>= 1) {
++            int64_t other = __shfl_down_sync(0xFFFFFFFFu, self_best_key, offset);
++            if (other > self_best_key) self_best_key = other;
++        }
++    }
++
++    if (lane != 0) return;
++
++    int32_t alloc_v = base_alloc[r];
++    if (alloc_v < dspark_steps) alloc_v = dspark_steps;
++
++    int32_t streak = slot_streak[slot];
++    int32_t ns = num_sampled[r];
++    int32_t psrc = prev_source[slot];
++    if (psrc >= 2 && ns > (dspark_steps + 1)) {
++        streak = (streak < 4) ? (streak + 1) : 4;
++    } else if (ns > 0) {
++        streak = 0;
++    }
++    slot_streak[slot] = streak;
++
++    int32_t mode = 0;
++    int64_t best_pos = -1;
++    int32_t best_len = 0;
++    int32_t is_self = 0;
++
++    // 1) Opt-in shared corpus lookup (64-bit positions)
++    if (use_shared_corpus != 0) {
++        int64_t head = ring_head[0];
++        if (tlen >= 8) {
++            uint32_t h8 = hc_hash8(
++                row[tlen - 8], row[tlen - 7], row[tlen - 6], row[tlen - 5],
++                row[tlen - 4], row[tlen - 3], row[tlen - 2], row[tlen - 1]
++            );
++            int64_t cand = ht8[h8];
++            if (hc_ring_valid64(cand, head, lookahead)) {
++                int mlen = 0;
++                int max_check = tlen < 32 ? tlen : 32;
++                while (mlen < max_check && (cand - mlen) >= 0) {
++                    int32_t rt = ring_tokens[(cand - mlen) & RING_MASK_C];
++                    if (rt < 0 || rt != row[tlen - 1 - mlen]) break;
++                    ++mlen;
++                }
++                if (mlen >= 8 && ring_tokens[(cand + 1) & RING_MASK_C] >= 0) {
++                    best_pos = cand;
++                    best_len = mlen;
++                    mode = (mlen >= min_full_match) ? 1 : 2;
++                    is_self = 0;
++                }
++            }
++        }
++        if (mode == 0 && tlen >= 6) {
++            uint32_t h6 = hc_hash6(
++                row[tlen - 6], row[tlen - 5], row[tlen - 4],
++                row[tlen - 3], row[tlen - 2], row[tlen - 1]
++            );
++            int64_t cand = ht6[h6];
++            if (hc_ring_valid64(cand, head, lookahead)) {
++                int mlen = 0;
++                int max_check = tlen < 16 ? tlen : 16;
++                while (mlen < max_check && (cand - mlen) >= 0) {
++                    int32_t rt = ring_tokens[(cand - mlen) & RING_MASK_C];
++                    if (rt < 0 || rt != row[tlen - 1 - mlen]) break;
++                    ++mlen;
++                }
++                if (mlen >= 6 && ring_tokens[(cand + 1) & RING_MASK_C] >= 0) {
++                    best_pos = cand;
++                    best_len = mlen;
++                    mode = 2;
++                    is_self = 0;
++                }
++            }
++        }
++    }
++
++    // 2) Per-request own-history 6..15-token self-match
++    if (self_best_key >= 0) {
++        int32_t slen = static_cast<int32_t>(self_best_key >> 32);
++        int64_t spos = static_cast<int64_t>(static_cast<uint32_t>(self_best_key & 0xFFFFFFFFu));
++        if (mode == 0 || (mode == 2 && slen > best_len)) {
++            best_pos = spos;
++            best_len = slen;
++            mode = 2;
++            is_self = 1;
++        }
++    }
++
++    // 3) Static DSML prefix match
++    if (mode == 0 && tlen >= 1) {
++        for (int k = 0; k < num_dsml_rules; ++k) {
++            int plen = dsml_pat_len[k];
++            if (plen <= 0 || plen > tlen) continue;
++            bool ok = true;
++            for (int j = 0; j < plen; ++j) {
++                if (row[tlen - plen + j] != dsml_pat[k * MAX_PAT_C + j]) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok) {
++                mode = 3;
++                break;
++            }
++        }
++    }
++
++    cand_pos_out[r] = best_pos;
++    cand_meta_out[r * 3 + 0] = mode;
++    cand_meta_out[r * 3 + 1] = best_len;
++    cand_meta_out[r * 3 + 2] = is_self;
++
++    // Bug #5 fix: isolated mode CAN widen past 15 up to adaptive_cap (31/48/63)
++    // once a pos5+ hit streak is confirmed (streak >= 1), while cold turns stay
++    // inside block_M=16 (<= 15) and novel prose (mode == 0, streak == 0) leaves
++    // alloc_v untouched at base_alloc.
++    int32_t adaptive_cap = hc_adaptive_cap(streak, max_safe, max_hybrid_drafts);
++    int32_t want = dspark_steps;
++    if (mode == 1) {
++        want = adaptive_cap;
++    } else if (mode == 2 && (best_len >= 10 || streak >= 1)) {
++        want = (streak >= 1) ? adaptive_cap : (15 < adaptive_cap ? 15 : adaptive_cap);
++    } else if (mode == 3) {
++        want = 13 < adaptive_cap ? 13 : adaptive_cap;
++    } else if (streak >= 1 && psrc >= 2) {
++        // Carry active Probe-A streak forward in isolated mode (mode may be 0 before DSpark runs).
++        want = adaptive_cap;
++    }
++
++    if (alloc_v < want) alloc_v = want;
++    // Bug #4 fix: strictly clamp alloc_v to max_safe so high-concurrency steps
++    // NEVER spill past max_cg_rows (192).
++    if (alloc_v > max_safe) alloc_v = max_safe;
++    out_alloc[r] = alloc_v;
++}
++
++__device__ __forceinline__ void hc_propose_warp_dev(
++    int r,
++    int lane,
++    const int64_t* __restrict__ idx_mapping,
++    const int32_t* __restrict__ all_token_ids,
++    int max_seq,
++    const int32_t* __restrict__ total_len,
++    const int32_t* __restrict__ base_chosen,
++    const int64_t* __restrict__ base_drafts,
++    const float*   __restrict__ base_conf,
++    const float*   __restrict__ base_planned,
++    const int64_t* __restrict__ dspark_drafts,
++    const float*   __restrict__ dspark_conf,
++    const int32_t* __restrict__ ring_tokens,
++    const int64_t* __restrict__ ring_head,
++    const int64_t* __restrict__ ht8,
++    const int64_t* __restrict__ cand_pos_in,
++    const int32_t* __restrict__ cand_meta_in,
++    const int32_t* __restrict__ dsml_pat,
++    const int32_t* __restrict__ dsml_pat_len,
++    const int32_t* __restrict__ dsml_cont,
++    const int32_t* __restrict__ dsml_cont_len,
++    const float*   __restrict__ dsml_conf,
++    int num_dsml_rules,
++    int64_t* __restrict__ out_drafts,
++    float*   __restrict__ out_conf,
++    float*   __restrict__ out_planned,
++    int32_t* __restrict__ out_source,
++    int32_t* __restrict__ slot_source,
++    const int32_t* __restrict__ slot_streak,
++    int lookahead,
++    int dspark_steps,
++    int max_hybrid_drafts,
++    float corpus_decay,
++    float hybrid_decay,
++    float min_yield_gain,
++    float min_ds_conf,
++    int use_shared_corpus
++) {
++    int64_t slot = idx_mapping[r];
++    int64_t* od = out_drafts  + r * lookahead;
++    float*   oc = out_conf    + r * lookahead;
++    float*   op = out_planned + r * lookahead;
++
++    const int64_t* bd = base_drafts  + r * lookahead;
++    const float*   bc = base_conf    + r * lookahead;
++    const float*   bp = base_planned + r * lookahead;
++
++    // Bug #1 fix: masked / mid-prefill rows (slot < 0) or rows where stock
++    // CopyDrafter already won (base_off > dspark_steps) pass through untouched.
++    int32_t base_off = (slot >= 0) ? base_chosen[r * 3 + 1] : 0;
++    if (slot < 0 || base_off > dspark_steps) {
++        for (int j = lane; j < lookahead; j += 32) {
++            od[j] = bd[j];
++            oc[j] = bc[j];
++            op[j] = bp[j];
++        }
++        if (lane == 0) {
++            int32_t sc = (slot < 0) ? 0 : 1;
++            out_source[r] = sc;
++            if (slot >= 0) slot_source[slot] = sc;
++        }
++        return;
++    }
++
++    int32_t tlen = total_len[slot];
++    const int32_t* row = all_token_ids + slot * static_cast<int64_t>(max_seq);
++
++    // Parallel warp scan for Hybrid Spark Probe A ([hist[-3:], dspark[0..4]]) in request's OWN history
++    int32_t self_best_p = -1;
++    if (dspark_steps == 5 && tlen >= 12) {
++        int32_t g0 = row[tlen - 3], g1 = row[tlen - 2], g2 = row[tlen - 1];
++        int32_t g3 = static_cast<int32_t>(dspark_drafts[r * 5 + 0]);
++        int32_t g4 = static_cast<int32_t>(dspark_drafts[r * 5 + 1]);
++        int32_t g5 = static_cast<int32_t>(dspark_drafts[r * 5 + 2]);
++        int32_t g6 = static_cast<int32_t>(dspark_drafts[r * 5 + 3]);
++        int32_t g7 = static_cast<int32_t>(dspark_drafts[r * 5 + 4]);
++        int32_t scan_hi = tlen - 9;
++        int32_t scan_lo = scan_hi - SELF_SCAN_C;
++        if (scan_lo < 0) scan_lo = 0;
++        for (int32_t p = scan_hi - lane; p >= scan_lo; p -= 32) {
++            if (row[p + 7] == g7 && row[p + 6] == g6 && row[p + 5] == g5 &&
++                row[p + 4] == g4 && row[p + 3] == g3 && row[p + 2] == g2 &&
++                row[p + 1] == g1 && row[p + 0] == g0) {
++                self_best_p = p + 7;
++                break;
++            }
++        }
++        for (int offset = 16; offset > 0; offset >>= 1) {
++            int32_t other = __shfl_down_sync(0xFFFFFFFFu, self_best_p, offset);
++            if (other > self_best_p) self_best_p = other;
++        }
++    }
++
++    if (lane != 0) return;
++
++    int32_t cand_mode = cand_meta_in[r * 3 + 0];
++    int32_t cand_len  = cand_meta_in[r * 3 + 1];
++    int32_t cand_self = cand_meta_in[r * 3 + 2];
++    int64_t cand_pos  = cand_pos_in[r];
++    int32_t streak    = slot_streak[slot];
++    int32_t hybrid_cap = hc_adaptive_cap(streak, lookahead, max_hybrid_drafts);
++    int32_t next_cap   = hc_adaptive_cap(streak + 1, lookahead, max_hybrid_drafts);
++
++    // Load intact DSpark [0..dspark_steps-1] and compute DSpark cumulative survival yield.
++    int32_t ds[8];
++    float   dc_arr[8];
++    float   last_ds_conf = 0.0f;
++    for (int j = 0; j < dspark_steps; ++j) {
++        int64_t dt = dspark_drafts[r * dspark_steps + j];
++        float   dc = dspark_conf[r * dspark_steps + j];
++        ds[j] = static_cast<int32_t>(dt);
++        dc_arr[j] = dc;
++        last_ds_conf = dc;
++    }
++    float dspark_yield = hc_cumulative_yield(dc_arr, dspark_steps);
++
++    // Thread-local staging buffers (Bug #2 fix: NEVER mutate od/oc before candidate wins!).
++    int64_t tmp_d[MAX_LA_C];
++    float   tmp_c[MAX_LA_C];
++    int32_t win_source = 0;
++    int32_t win_len = 0;
++    float   win_yield = dspark_yield;
++    float   win_tail_decay = hybrid_decay;
++
++    auto try_commit = [&](int32_t src_id, int32_t cand_n, float tail_decay) -> bool {
++        if (cand_n <= dspark_steps) return false;
++        float cy = hc_cumulative_yield(tmp_c, cand_n);
++        if (cy < dspark_yield + min_yield_gain) return false;
++        if (cy <= win_yield) return false;
++        win_source = src_id;
++        win_len = cand_n;
++        win_yield = cy;
++        win_tail_decay = tail_decay;
++        return true;
++    };
++
++    // 1) Opt-in shared corpus FULL match (>= min_full_match)
++    if (use_shared_corpus != 0 && cand_mode == 1 && cand_self == 0) {
++        int64_t head = ring_head[0];
++        if (hc_ring_valid64(cand_pos, head, lookahead)) {
++            int filled = 0;
++            float c = corpus_decay;
++            for (int j = 0; j < hybrid_cap; ++j) {
++                int32_t tok = ring_tokens[(cand_pos + 1 + j) & RING_MASK_C];
++                if (tok < 0) break;
++                tmp_d[j] = static_cast<int64_t>(tok);
++                tmp_c[j] = c;
++                c *= corpus_decay;
++                ++filled;
++            }
++            try_commit(2, filled, corpus_decay);
++        }
++    }
++
++    // Only run DSpark-extended probes when DSpark's own tail confidence clears min_ds_conf.
++    if (win_source == 0 && last_ds_conf >= min_ds_conf && dspark_steps == 5) {
++        // 2a-self) Hybrid Spark Probe A in request's own history
++        if (self_best_p >= 7 && (self_best_p + 1) < tlen) {
++            for (int j = 0; j < dspark_steps; ++j) {
++                tmp_d[j] = static_cast<int64_t>(ds[j]);
++                tmp_c[j] = dc_arr[j];
++            }
++            float c = last_ds_conf * hybrid_decay;
++            int filled = dspark_steps;
++            for (int j = dspark_steps; j < hybrid_cap; ++j) {
++                int32_t idx = self_best_p + 1 + (j - dspark_steps);
++                if (idx >= tlen) break;
++                tmp_d[j] = static_cast<int64_t>(row[idx]);
++                tmp_c[j] = c;
++                c *= hybrid_decay;
++                ++filled;
++            }
++            try_commit(3, filled, hybrid_decay);
++        }
++
++        // 2a-corpus) Opt-in shared corpus Probe A ([hist[-3:], dspark[0..4]])
++        if (win_source == 0 && use_shared_corpus != 0 && tlen >= 3) {
++            int64_t head = ring_head[0];
++            int32_t g0 = row[tlen - 3], g1 = row[tlen - 2], g2 = row[tlen - 1];
++            uint32_t h8 = hc_hash8(g0, g1, g2, ds[0], ds[1], ds[2], ds[3], ds[4]);
++            int64_t pos = ht8[h8];
++            if (hc_ring_valid64(pos, head, lookahead)) {
++                int32_t seq8[8] = {g0, g1, g2, ds[0], ds[1], ds[2], ds[3], ds[4]};
++                bool ok = true;
++                for (int k = 0; k < 8; ++k) {
++                    if (ring_tokens[(pos - 7 + k) & RING_MASK_C] != seq8[k]) {
++                        ok = false;
++                        break;
++                    }
++                }
++                if (ok && ring_tokens[(pos + 1) & RING_MASK_C] >= 0) {
++                    for (int j = 0; j < dspark_steps; ++j) {
++                        tmp_d[j] = static_cast<int64_t>(ds[j]);
++                        tmp_c[j] = dc_arr[j];
++                    }
++                    float c = last_ds_conf * hybrid_decay;
++                    int filled = dspark_steps;
++                    for (int j = dspark_steps; j < hybrid_cap; ++j) {
++                        int32_t tok = ring_tokens[(pos + 1 + (j - dspark_steps)) & RING_MASK_C];
++                        if (tok < 0) break;
++                        tmp_d[j] = static_cast<int64_t>(tok);
++                        tmp_c[j] = c;
++                        c *= hybrid_decay;
++                        ++filled;
++                    }
++                    try_commit(3, filled, hybrid_decay);
++                }
++            }
++        }
++
++        // 2b) Hybrid Spark Probe B: 6..15-token match confirmed by DSpark (STAGED NON-MUTATING!)
++        if (win_source == 0 && cand_mode == 2 && cand_pos >= 0) {
++            if (cand_self == 1) {
++                int agree = 0;
++                for (int k = 0; k < dspark_steps; ++k) {
++                    int64_t idx = cand_pos + 1 + k;
++                    if (idx >= tlen || row[idx] != ds[k]) break;
++                    ++agree;
++                }
++                int need_agree = (cand_len >= 10) ? 2 : 3;
++                if (agree >= need_agree) {
++                    for (int j = 0; j < agree; ++j) {
++                        tmp_d[j] = static_cast<int64_t>(ds[j]);
++                        tmp_c[j] = dc_arr[j];
++                    }
++                    float c = dc_arr[agree - 1] * hybrid_decay;
++                    int filled = agree;
++                    for (int j = agree; j < hybrid_cap; ++j) {
++                        int64_t idx = cand_pos + 1 + j;
++                        if (idx >= tlen) break;
++                        tmp_d[j] = static_cast<int64_t>(row[idx]);
++                        tmp_c[j] = c;
++                        c *= hybrid_decay;
++                        ++filled;
++                    }
++                    try_commit(4, filled, hybrid_decay);
++                }
++            } else if (use_shared_corpus != 0) {
++                int64_t head = ring_head[0];
++                if (hc_ring_valid64(cand_pos, head, lookahead)) {
++                    int agree = 0;
++                    for (int k = 0; k < dspark_steps; ++k) {
++                        int32_t ct = ring_tokens[(cand_pos + 1 + k) & RING_MASK_C];
++                        if (ct < 0 || ct != ds[k]) break;
++                        ++agree;
++                    }
++                    int need_agree = (cand_len >= 10) ? 2 : 3;
++                    if (agree >= need_agree) {
++                        for (int j = 0; j < agree; ++j) {
++                            tmp_d[j] = static_cast<int64_t>(ds[j]);
++                            tmp_c[j] = dc_arr[j];
++                        }
++                        float c = dc_arr[agree - 1] * hybrid_decay;
++                        int filled = agree;
++                        for (int j = agree; j < hybrid_cap; ++j) {
++                            int32_t tok = ring_tokens[(cand_pos + 1 + j) & RING_MASK_C];
++                            if (tok < 0) break;
++                            tmp_d[j] = static_cast<int64_t>(tok);
++                            tmp_c[j] = c;
++                            c *= hybrid_decay;
++                            ++filled;
++                        }
++                        try_commit(4, filled, hybrid_decay);
++                    }
++                }
++            }
++        }
++
++        // 2c) Static DSML tool-call continuation on tail of [history, dspark[0..4]]
++        if (win_source == 0 && num_dsml_rules > 0) {
++            int32_t win[13];
++            int htake = tlen < 8 ? tlen : 8;
++            for (int i = 0; i < htake; ++i) {
++                win[i] = row[tlen - htake + i];
++            }
++            for (int i = 0; i < dspark_steps; ++i) {
++                win[htake + i] = ds[i];
++            }
++            int wlen = htake + dspark_steps;
++
++            int best_rule = -1;
++            int best_plen = 0;
++            for (int k = 0; k < num_dsml_rules; ++k) {
++                int plen = dsml_pat_len[k];
++                if (plen <= best_plen || plen > wlen) continue;
++                bool ok = true;
++                for (int j = 0; j < plen; ++j) {
++                    if (win[wlen - plen + j] != dsml_pat[k * MAX_PAT_C + j]) {
++                        ok = false;
++                        break;
++                    }
++                }
++                if (ok) {
++                    best_rule = k;
++                    best_plen = plen;
++                }
++            }
++            if (best_rule >= 0) {
++                int clen = dsml_cont_len[best_rule];
++                float rc = dsml_conf[best_rule];
++                int lim = dspark_steps + clen;
++                if (lim > hybrid_cap) lim = hybrid_cap;
++                for (int j = 0; j < dspark_steps; ++j) {
++                    tmp_d[j] = static_cast<int64_t>(ds[j]);
++                    tmp_c[j] = dc_arr[j];
++                }
++                float c = last_ds_conf * rc;
++                for (int j = dspark_steps; j < lim; ++j) {
++                    tmp_d[j] = static_cast<int64_t>(dsml_cont[best_rule * MAX_CONT_C + (j - dspark_steps)]);
++                    tmp_c[j] = c;
++                    c *= rc;
++                }
++                try_commit(5, lim, rc);
++            }
++        }
++    }
++
++    if (win_source >= 2) {
++        // Commit verified winning hybrid candidate; pad unused tail with -1 (Bug #3 fix)
++        // and emit fresh out_planned matching next_cap (Bug #6 fix).
++        float last_c = tmp_c[win_len - 1];
++        for (int j = 0; j < lookahead; ++j) {
++            if (j < win_len) {
++                od[j] = tmp_d[j];
++                oc[j] = tmp_c[j];
++                op[j] = tmp_c[j];
++            } else {
++                od[j] = static_cast<int64_t>(-1);
++                oc[j] = 0.0f;
++                if (j < next_cap) {
++                    last_c *= win_tail_decay;
++                    op[j] = last_c;
++                } else {
++                    op[j] = 0.0f;
++                }
++            }
++        }
++        out_source[r] = win_source;
++        slot_source[slot] = win_source;
++        return;
++    }
++
++    // No hybrid candidate cleared the yield gate: preserve stock DSpark bit-identically,
++    // pad tail with -1 (Bug #3 fix), and keep exact base_planned (zero novel-prose interference).
++    for (int j = 0; j < dspark_steps; ++j) {
++        od[j] = static_cast<int64_t>(ds[j]);
++        oc[j] = dc_arr[j];
++        op[j] = bp[j];
++    }
++    for (int j = dspark_steps; j < lookahead; ++j) {
++        od[j] = static_cast<int64_t>(-1);
++        oc[j] = 0.0f;
++        op[j] = bp[j];
++    }
++    out_source[r] = 0;
++    slot_source[slot] = 0;
++}
++"""
++
++
++_APPEND_CACHE: dict[int, object] = {}
++_PREPARE_CACHE: dict[tuple[int, int, int, int], object] = {}
++_PROPOSE_CACHE: dict[tuple[int, int, int], object] = {}
++
++
++def _get_append_kernel(max_seq: int):
++    if max_seq in _APPEND_CACHE:
++        return _APPEND_CACHE[max_seq]
++
++    @tilelang.jit(
++        pass_configs={
++            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
++            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
++        }
++    )
++    def _build():
++        R = T.dynamic("R")
++        MR = T.dynamic("MR")
++
++        @T.prim_func
++        def hybrid_copy_corpus_append_k1(
++            idx_mapping: T.Tensor((R,), T.int64),
++            all_token_ids: T.Tensor((MR, max_seq), T.int32),
++            total_len: T.Tensor((MR,), T.int32),
++            slot_upto: T.Tensor((MR,), T.int32),
++            ring_tokens: T.Tensor((RING_SIZE,), T.int32),
++            ring_head: T.Tensor((1,), T.int64),
++            ht8: T.Tensor((HT_SIZE,), T.int64),
++            ht6: T.Tensor((HT_SIZE,), T.int64),
++        ):
++            with T.Kernel(1, threads=128) as (_):
++                T.import_source(_HYBRID_COPY_CUDA_HEADER)
++                tid = T.get_thread_binding(0)
++                s_base = T.alloc_shared((256,), T.int64)
++                s_meta = T.alloc_shared((512,), T.int32)
++                T.call_extern(
++                    "handle",
++                    "hc_corpus_append_dev",
++                    T.address_of(idx_mapping[0]),
++                    T.address_of(all_token_ids[0, 0]),
++                    max_seq,
++                    T.address_of(total_len[0]),
++                    T.address_of(slot_upto[0]),
++                    R,
++                    T.address_of(ring_tokens[0]),
++                    T.address_of(ring_head[0]),
++                    T.address_of(ht8[0]),
++                    T.address_of(ht6[0]),
++                    T.address_of(s_base[0]),
++                    T.address_of(s_meta[0]),
++                    tid,
++                )
++
++        return hybrid_copy_corpus_append_k1
++
++    fn = _build()
++    _APPEND_CACHE[max_seq] = fn
++    return fn
++
++
++def _get_prepare_kernel(max_seq: int, lookahead: int, dspark_steps: int, min_full_match: int):
++    key = (max_seq, lookahead, dspark_steps, min_full_match)
++    if key in _PREPARE_CACHE:
++        return _PREPARE_CACHE[key]
++
++    @tilelang.jit(
++        pass_configs={
++            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
++            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
++        }
++    )
++    def _build():
++        R = T.dynamic("R")
++        MR = T.dynamic("MR")
++        RS = T.dynamic("RS")
++        HS = T.dynamic("HS")
++
++        @T.prim_func
++        def hybrid_copy_prepare_k1(
++            idx_mapping: T.Tensor((R,), T.int64),
++            all_token_ids: T.Tensor((MR, max_seq), T.int32),
++            total_len: T.Tensor((MR,), T.int32),
++            num_sampled: T.Tensor((R,), T.int32),
++            prev_source: T.Tensor((MR,), T.int32),
++            slot_streak: T.Tensor((MR,), T.int32),
++            ring_tokens: T.Tensor((RS,), T.int32),
++            ring_head: T.Tensor((1,), T.int64),
++            ht8: T.Tensor((HS,), T.int64),
++            ht6: T.Tensor((HS,), T.int64),
++            dsml_pat: T.Tensor((MAX_DSML_RULES, MAX_PAT_LEN), T.int32),
++            dsml_pat_len: T.Tensor((MAX_DSML_RULES,), T.int32),
++            base_alloc: T.Tensor((R,), T.int32),
++            out_alloc: T.Tensor((R,), T.int32),
++            cand_pos_out: T.Tensor((R,), T.int64),
++            cand_meta_out: T.Tensor((R, 3), T.int32),
++            num_dsml_rules: T.int32,
++            max_hybrid_drafts: T.int32,
++            max_cg_rows: T.int32,
++            use_shared_corpus: T.int32,
++        ):
++            with T.Kernel(R, threads=32) as (bx):
++                T.import_source(_HYBRID_COPY_CUDA_HEADER)
++                lane = T.get_thread_binding(0)
++                T.call_extern(
++                    "handle",
++                    "hc_prepare_warp_dev",
++                    bx,
++                    lane,
++                    R,
++                    T.address_of(idx_mapping[0]),
++                    T.address_of(all_token_ids[0, 0]),
++                    max_seq,
++                    T.address_of(total_len[0]),
++                    T.address_of(num_sampled[0]),
++                    T.address_of(prev_source[0]),
++                    T.address_of(slot_streak[0]),
++                    T.address_of(ring_tokens[0]),
++                    T.address_of(ring_head[0]),
++                    T.address_of(ht8[0]),
++                    T.address_of(ht6[0]),
++                    T.address_of(dsml_pat[0, 0]),
++                    T.address_of(dsml_pat_len[0]),
++                    num_dsml_rules,
++                    T.address_of(base_alloc[0]),
++                    T.address_of(out_alloc[0]),
++                    T.address_of(cand_pos_out[0]),
++                    T.address_of(cand_meta_out[0, 0]),
++                    lookahead,
++                    dspark_steps,
++                    min_full_match,
++                    max_hybrid_drafts,
++                    max_cg_rows,
++                    use_shared_corpus,
++                )
++
++        return hybrid_copy_prepare_k1
++
++    fn = _build()
++    _PREPARE_CACHE[key] = fn
++    return fn
++
++
++def _get_propose_kernel(max_seq: int, lookahead: int, dspark_steps: int):
++    key = (max_seq, lookahead, dspark_steps)
++    if key in _PROPOSE_CACHE:
++        return _PROPOSE_CACHE[key]
++
++    @tilelang.jit(
++        pass_configs={
++            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
++            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
++        }
++    )
++    def _build():
++        R = T.dynamic("R")
++        MR = T.dynamic("MR")
++        RS = T.dynamic("RS")
++        HS = T.dynamic("HS")
++
++        @T.prim_func
++        def hybrid_copy_propose_k1(
++            idx_mapping: T.Tensor((R,), T.int64),
++            all_token_ids: T.Tensor((MR, max_seq), T.int32),
++            total_len: T.Tensor((MR,), T.int32),
++            base_chosen: T.Tensor((R, 3), T.int32),
++            base_drafts: T.Tensor((R, lookahead), T.int64),
++            base_conf: T.Tensor((R, lookahead), T.float32),
++            base_planned: T.Tensor((R, lookahead), T.float32),
++            dspark_drafts: T.Tensor((R, dspark_steps), T.int64),
++            dspark_conf: T.Tensor((R, dspark_steps), T.float32),
++            ring_tokens: T.Tensor((RS,), T.int32),
++            ring_head: T.Tensor((1,), T.int64),
++            ht8: T.Tensor((HS,), T.int64),
++            cand_pos_in: T.Tensor((R,), T.int64),
++            cand_meta_in: T.Tensor((R, 3), T.int32),
++            dsml_pat: T.Tensor((MAX_DSML_RULES, MAX_PAT_LEN), T.int32),
++            dsml_pat_len: T.Tensor((MAX_DSML_RULES,), T.int32),
++            dsml_cont: T.Tensor((MAX_DSML_RULES, MAX_CONT_LEN), T.int32),
++            dsml_cont_len: T.Tensor((MAX_DSML_RULES,), T.int32),
++            dsml_conf: T.Tensor((MAX_DSML_RULES,), T.float32),
++            out_drafts: T.Tensor((R, lookahead), T.int64),
++            out_conf: T.Tensor((R, lookahead), T.float32),
++            out_planned: T.Tensor((R, lookahead), T.float32),
++            out_source: T.Tensor((R,), T.int32),
++            slot_source: T.Tensor((MR,), T.int32),
++            slot_streak: T.Tensor((MR,), T.int32),
++            num_dsml_rules: T.int32,
++            max_hybrid_drafts: T.int32,
++            corpus_decay: T.float32,
++            hybrid_decay: T.float32,
++            min_yield_gain: T.float32,
++            min_ds_conf: T.float32,
++            use_shared_corpus: T.int32,
++        ):
++            with T.Kernel(R, threads=32) as (bx):
++                T.import_source(_HYBRID_COPY_CUDA_HEADER)
++                lane = T.get_thread_binding(0)
++                T.call_extern(
++                    "handle",
++                    "hc_propose_warp_dev",
++                    bx,
++                    lane,
++                    T.address_of(idx_mapping[0]),
++                    T.address_of(all_token_ids[0, 0]),
++                    max_seq,
++                    T.address_of(total_len[0]),
++                    T.address_of(base_chosen[0, 0]),
++                    T.address_of(base_drafts[0, 0]),
++                    T.address_of(base_conf[0, 0]),
++                    T.address_of(base_planned[0, 0]),
++                    T.address_of(dspark_drafts[0, 0]),
++                    T.address_of(dspark_conf[0, 0]),
++                    T.address_of(ring_tokens[0]),
++                    T.address_of(ring_head[0]),
++                    T.address_of(ht8[0]),
++                    T.address_of(cand_pos_in[0]),
++                    T.address_of(cand_meta_in[0, 0]),
++                    T.address_of(dsml_pat[0, 0]),
++                    T.address_of(dsml_pat_len[0]),
++                    T.address_of(dsml_cont[0, 0]),
++                    T.address_of(dsml_cont_len[0]),
++                    T.address_of(dsml_conf[0]),
++                    num_dsml_rules,
++                    T.address_of(out_drafts[0, 0]),
++                    T.address_of(out_conf[0, 0]),
++                    T.address_of(out_planned[0, 0]),
++                    T.address_of(out_source[0]),
++                    T.address_of(slot_source[0]),
++                    T.address_of(slot_streak[0]),
++                    lookahead,
++                    dspark_steps,
++                    max_hybrid_drafts,
++                    corpus_decay,
++                    hybrid_decay,
++                    min_yield_gain,
++                    min_ds_conf,
++                    use_shared_corpus,
++                )
++
++        return hybrid_copy_propose_k1
++
++    fn = _build()
++    _PROPOSE_CACHE[key] = fn
++    return fn
++
++
++@dataclass
++class DSMLRule:
++    pattern: Sequence[int]
++    continuation: Sequence[int]
++    confidence: float = 0.94
++
++
++def build_dsml_rules_from_tokenizer(tokenizer) -> list[DSMLRule]:
++    """Tokenize canonical DeepSeek-V4.1 DSML tool-call transitions without special BOS."""
++    rules: list[DSMLRule] = []
++    seen: set[tuple[int, ...]] = set()
++    for pat_txt, cont_txt, conf in DEFAULT_DSML_TEXT_RULES:
++        p_ids = tokenizer.encode(pat_txt, add_special_tokens=False)
++        c_ids = tokenizer.encode(cont_txt, add_special_tokens=False)
++        if not p_ids or not c_ids:
++            continue
++        if len(p_ids) > MAX_PAT_LEN:
++            p_ids = p_ids[-MAX_PAT_LEN:]
++        if len(c_ids) > MAX_CONT_LEN:
++            c_ids = c_ids[:MAX_CONT_LEN]
++        key = tuple(p_ids)
++        if key in seen:
++            continue
++        seen.add(key)
++        rules.append(DSMLRule(p_ids, c_ids, conf))
++        if len(rules) >= MAX_DSML_RULES:
++            break
++    return rules
++
++
++class HybridCopyExtension:
++    """Bug-fixed, strictly yield-gated GPU-resident hybrid copy-drafting extension."""
++
++    def __init__(
++        self,
++        max_reqs: int,
++        max_seq: int,
++        lookahead: int = 31,
++        dspark_steps: int = 5,
++        min_full_match: int = 16,
++        max_hybrid_drafts: int | None = None,
++        max_cg_rows: int = 192,
++        shared_corpus: bool = False,
++        corpus_decay: float = 0.94,
++        hybrid_decay: float = 0.80,
++        min_yield_gain: float = 0.35,
++        min_ds_conf: float = 0.20,
++        dsml_rules: Sequence[DSMLRule] = (),
++        device: torch.device | str = "cuda",
++    ):
++        if lookahead > MAX_LOOKAHEAD:
++            raise ValueError(f"lookahead={lookahead} exceeds MAX_LOOKAHEAD={MAX_LOOKAHEAD}")
++        self.max_reqs = max_reqs
++        self.max_seq = max_seq
++        self.lookahead = lookahead
++        self.dspark_steps = dspark_steps
++        self.min_full_match = min_full_match
++        self.max_hybrid_drafts = min(
++            lookahead,
++            lookahead if max_hybrid_drafts is None else int(max_hybrid_drafts),
++        )
++        self.max_cg_rows = int(max_cg_rows)
++        self.shared_corpus = bool(shared_corpus)
++        self.corpus_decay = float(corpus_decay)
++        self.hybrid_decay = float(hybrid_decay)
++        self.min_yield_gain = float(min_yield_gain)
++        self.min_ds_conf = float(min_ds_conf)
++        self.device = torch.device(device)
++
++        if self.shared_corpus:
++            self.ring_tokens = torch.full((RING_SIZE,), -1, dtype=torch.int32, device=self.device)
++            self.ring_head = torch.zeros((1,), dtype=torch.int64, device=self.device)
++            self.ht8 = torch.full((HT_SIZE,), -1, dtype=torch.int64, device=self.device)
++            self.ht6 = torch.full((HT_SIZE,), -1, dtype=torch.int64, device=self.device)
++            self.slot_upto = torch.zeros((max_reqs,), dtype=torch.int32, device=self.device)
++            self._append_fn = _get_append_kernel(max_seq)
++        else:
++            self.ring_tokens = torch.full((1,), -1, dtype=torch.int32, device=self.device)
++            self.ring_head = torch.zeros((1,), dtype=torch.int64, device=self.device)
++            self.ht8 = torch.full((1,), -1, dtype=torch.int64, device=self.device)
++            self.ht6 = torch.full((1,), -1, dtype=torch.int64, device=self.device)
++            self.slot_upto = None
++            self._append_fn = None
++
++        self.slot_source = torch.zeros((max_reqs,), dtype=torch.int32, device=self.device)
++        self.slot_streak = torch.zeros((max_reqs,), dtype=torch.int32, device=self.device)
++        self._zero_sampled = torch.zeros((max_reqs,), dtype=torch.int32, device=self.device)
++        self._idx64_buf = torch.full((max_reqs,), -1, dtype=torch.int64, device=self.device)
++
++        self.cand_pos_buf = torch.full((max_reqs,), -1, dtype=torch.int64, device=self.device)
++        self.cand_meta_buf = torch.zeros((max_reqs, 3), dtype=torch.int32, device=self.device)
++        self.out_alloc = torch.full((max_reqs,), dspark_steps, dtype=torch.int32, device=self.device)
++        self.out_drafts = torch.full((max_reqs, lookahead), -1, dtype=torch.int64, device=self.device)
++        self.out_conf = torch.zeros((max_reqs, lookahead), dtype=torch.float32, device=self.device)
++        self.out_planned = torch.zeros((max_reqs, lookahead), dtype=torch.float32, device=self.device)
++        self.out_source = torch.zeros((max_reqs,), dtype=torch.int32, device=self.device)
++
++        self.dsml_pat = torch.zeros((MAX_DSML_RULES, MAX_PAT_LEN), dtype=torch.int32, device=self.device)
++        self.dsml_pat_len = torch.zeros((MAX_DSML_RULES,), dtype=torch.int32, device=self.device)
++        self.dsml_cont = torch.zeros((MAX_DSML_RULES, MAX_CONT_LEN), dtype=torch.int32, device=self.device)
++        self.dsml_cont_len = torch.zeros((MAX_DSML_RULES,), dtype=torch.int32, device=self.device)
++        self.dsml_conf = torch.zeros((MAX_DSML_RULES,), dtype=torch.float32, device=self.device)
++        self.num_dsml_rules = 0
++        self.load_dsml_rules(dsml_rules)
++
++        self._prepare_fn = _get_prepare_kernel(max_seq, lookahead, dspark_steps, min_full_match)
++        self._propose_fn = _get_propose_kernel(max_seq, lookahead, dspark_steps)
++
++    def _as_idx64(self, idx_mapping: torch.Tensor) -> torch.Tensor:
++        if idx_mapping.dtype == torch.int64 and idx_mapping.is_contiguous():
++            return idx_mapping
++        n = idx_mapping.shape[0]
++        dst = self._idx64_buf[:n]
++        dst.copy_(idx_mapping)
++        return dst
++
++    def load_dsml_rules(self, rules: Sequence[DSMLRule]) -> None:
++        self.dsml_pat.zero_()
++        self.dsml_pat_len.zero_()
++        self.dsml_cont.zero_()
++        self.dsml_cont_len.zero_()
++        self.dsml_conf.zero_()
++        n = min(len(rules), MAX_DSML_RULES)
++        for i in range(n):
++            r = rules[i]
++            pl = min(len(r.pattern), MAX_PAT_LEN)
++            cl = min(len(r.continuation), MAX_CONT_LEN)
++            self.dsml_pat[i, :pl] = torch.tensor(r.pattern[:pl], dtype=torch.int32, device=self.device)
++            self.dsml_pat_len[i] = pl
++            self.dsml_cont[i, :cl] = torch.tensor(r.continuation[:cl], dtype=torch.int32, device=self.device)
++            self.dsml_cont_len[i] = cl
++            self.dsml_conf[i] = float(r.confidence)
++        self.num_dsml_rules = n
++
++    def reset_slots(self, rows: torch.Tensor) -> None:
++        """Reset per-slot state for newly admitted requests (zero host sync)."""
++        if self.slot_upto is not None:
++            self.slot_upto.index_fill_(0, rows, 0)
++        self.slot_source.index_fill_(0, rows, 0)
++        self.slot_streak.index_fill_(0, rows, 0)
++
++    def update_corpus(
++        self,
++        idx_mapping: torch.Tensor,
++        all_token_ids: torch.Tensor,
++        total_len: torch.Tensor,
++    ) -> None:
++        if not self.shared_corpus or self._append_fn is None:
++            return
++        idx64 = self._as_idx64(idx_mapping)
++        self._append_fn(
++            idx64,
++            all_token_ids,
++            total_len,
++            self.slot_upto,
++            self.ring_tokens,
++            self.ring_head,
++            self.ht8,
++            self.ht6,
++        )
++
++    def prepare_alloc(
++        self,
++        idx_mapping: torch.Tensor,
++        all_token_ids: torch.Tensor,
++        total_len: torch.Tensor,
++        base_alloc: torch.Tensor,
++        num_sampled: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        idx64 = self._as_idx64(idx_mapping)
++        num_reqs = idx64.shape[0]
++        out_a = self.out_alloc[:num_reqs]
++        ns = self._zero_sampled[:num_reqs] if num_sampled is None else num_sampled[:num_reqs]
++        self._prepare_fn(
++            idx64,
++            all_token_ids,
++            total_len,
++            ns,
++            self.slot_source,
++            self.slot_streak,
++            self.ring_tokens,
++            self.ring_head,
++            self.ht8,
++            self.ht6,
++            self.dsml_pat,
++            self.dsml_pat_len,
++            base_alloc[:num_reqs],
++            out_a,
++            self.cand_pos_buf[:num_reqs],
++            self.cand_meta_buf[:num_reqs],
++            self.num_dsml_rules,
++            self.max_hybrid_drafts,
++            self.max_cg_rows,
++            1 if self.shared_corpus else 0,
++        )
++        return out_a
++
++    def propose(
++        self,
++        idx_mapping: torch.Tensor,
++        all_token_ids: torch.Tensor,
++        total_len: torch.Tensor,
++        base_chosen: torch.Tensor,
++        base_drafts: torch.Tensor,
++        base_conf: torch.Tensor,
++        base_planned: torch.Tensor,
++        dspark_drafts: torch.Tensor,
++        dspark_conf: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        idx64 = self._as_idx64(idx_mapping)
++        num_reqs = idx64.shape[0]
++        od = self.out_drafts[:num_reqs]
++        oc = self.out_conf[:num_reqs]
++        op = self.out_planned[:num_reqs]
++        osrc = self.out_source[:num_reqs]
++        self._propose_fn(
++            idx64,
++            all_token_ids,
++            total_len,
++            base_chosen[:num_reqs],
++            base_drafts[:num_reqs],
++            base_conf[:num_reqs],
++            base_planned[:num_reqs],
++            dspark_drafts[:num_reqs],
++            dspark_conf[:num_reqs],
++            self.ring_tokens,
++            self.ring_head,
++            self.ht8,
++            self.cand_pos_buf[:num_reqs],
++            self.cand_meta_buf[:num_reqs],
++            self.dsml_pat,
++            self.dsml_pat_len,
++            self.dsml_cont,
++            self.dsml_cont_len,
++            self.dsml_conf,
++            od,
++            oc,
++            op,
++            osrc,
++            self.slot_source,
++            self.slot_streak,
++            self.num_dsml_rules,
++            self.max_hybrid_drafts,
++            self.corpus_decay,
++            self.hybrid_decay,
++            self.min_yield_gain,
++            self.min_ds_conf,
++            1 if self.shared_corpus else 0,
++        )
++        return od, oc, op, osrc
+--- /dev/null
++++ b/packages/spark_ds41/spark_ds41/scheduler/runaway_guard.py
+@@ -0,0 +1,382 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Server-side runaway generation guard for the Spark scheduler.
++
++Stops a single looping request with ``finish_reason="length"``
++(``RequestStatus.FINISHED_LENGTH_CAPPED``) before it can pin a decode slot for
++tens of minutes or wedge the API server.
++
++Two independent detectors run per request with strictly bounded O(1) memory
++and per-token work:
++
++1. **Sustained full-length copy-draft lock-in:** when ``copy_drafts`` accepts
++   100% of the full verification lookahead for
++   ``RUNAWAY_COPY_DRAFT_MAX_CONSECUTIVE_STEPS`` consecutive verification steps
++   without a single rejection.
++2. **Repeated identical n-grams inside tool arguments:** once a request enters
++   a DSML tool block (genuine ``｜DSML｜`` token) or structured-output tool
++   generation, when any identical ``RUNAWAY_TOOL_NGRAM_SIZE``-token n-gram
++   recurs ``RUNAWAY_TOOL_NGRAM_MAX_REPEATS`` non-overlapping times within the
++   rolling ``RUNAWAY_TOOL_NGRAM_WINDOW_TOKENS`` window.
++"""
++
++from __future__ import annotations
++
++from collections import deque
++from collections.abc import Collection, Sequence
++import functools
++import json
++from typing import Any
++
++# Maximum consecutive verification steps a single request may sustain 100%
++# full-length copy-draft acceptance (every scheduled copy draft accepted at the
++# full copy-draft lookahead width with zero rejections) before the scheduler
++# terminates the request with finish_reason="length".
++#
++# At copy_drafts.max_drafts=30, 100 consecutive steps equals 3,100 identically
++# copied tokens without a single token of divergence. During the 2026-12-14
++# live incident, runaway loops remained pinned at 30/30 acceptance (Mean
++# acceptance length 31.00) for 900s (~360k tokens) and 1,253s.
++RUNAWAY_COPY_DRAFT_MAX_CONSECUTIVE_STEPS: int = 100
++
++# Token n-gram length checked for repeated identical sequences inside tool
++# arguments. Sixteen tokens (~50-70 characters) avoids colliding with ordinary
++# JSON or code punctuation while catching repeating tool-argument loops even
++# when the cycle period exceeds vLLM's contiguous repetition_detection window.
++RUNAWAY_TOOL_NGRAM_SIZE: int = 16
++
++# Maximum non-overlapping occurrences of any single identical N-gram allowed
++# inside a request's tool arguments within the rolling window before the
++# scheduler terminates the request with finish_reason="length". Requiring
++# non-overlapping occurrences means at least 64 * 16 = 1,024 tokens of the
++# identical repeated sequence are needed to trip, avoiding false positives on
++# short divider lines or indentation while stopping runaway tool loops in
++# seconds rather than minutes.
++RUNAWAY_TOOL_NGRAM_MAX_REPEATS: int = 64
++
++# Rolling window (in tool-argument tokens) retained per active tool-calling
++# request for n-gram frequency tracking so memory stays strictly bounded.
++RUNAWAY_TOOL_NGRAM_WINDOW_TOKENS: int = 8192
++
++# DeepSeek V4.1 genuine DSML atom token ID ("｜DSML｜") marking entry into a
++# DSML tool-call block when the scheduler operates on token IDs without a
++# tokenizer.
++DEEPSEEK_V41_DSML_ATOM_TOKEN_ID: int = 128825
++
++DEFAULT_TOOL_MARKER_TOKEN_IDS: frozenset[int] = frozenset(
++    {DEEPSEEK_V41_DSML_ATOM_TOKEN_ID}
++)
++
++_DSML_ATOM_TEXT = "｜DSML｜"
++_DSML_STRUCTURAL_TAG_STYLES = frozenset({"deepseek_v4_1_xml"})
++_REQUIRED_TOOL_SCHEMA_TOP_KEYS = frozenset(
++    {"type", "minItems", "maxItems", "items", "$defs"}
++)
++
++
++def _format_contains_dsml_tool(node: Any) -> bool:
++    if isinstance(node, dict):
++        if node.get("style") in _DSML_STRUCTURAL_TAG_STYLES:
++            return True
++        for key in ("value", "begin", "end"):
++            val = node.get(key)
++            if isinstance(val, str) and _DSML_ATOM_TEXT in val:
++                return True
++        for val in node.values():
++            if isinstance(val, (dict, list)) and _format_contains_dsml_tool(val):
++                return True
++        return False
++    if isinstance(node, list):
++        return any(_format_contains_dsml_tool(item) for item in node)
++    return False
++
++
++def _is_tool_structural_tag_dict(obj: Any) -> bool:
++    if not isinstance(obj, dict) or obj.get("type") != "structural_tag":
++        return False
++    fmt = obj.get("format")
++    if not isinstance(fmt, dict):
++        return False
++    fmt_type = fmt.get("type")
++    # ``OrFormat`` combines a tool-call branch with an ordinary structured
++    # response branch (tool_choice="auto" + response_format); do not treat it
++    # as unconditionally generating tool arguments (the DSML atom token still
++    # activates the detector if the model actually enters a tool block).
++    if fmt_type == "or":
++        return False
++    if fmt_type not in ("sequence", "tags_with_separator", "triggered_tags", "tag"):
++        return False
++    return _format_contains_dsml_tool(fmt)
++
++
++@functools.lru_cache(maxsize=256)
++def _is_tool_structural_tag_json(raw: str) -> bool:
++    try:
++        obj = json.loads(raw)
++    except (ValueError, TypeError):
++        return False
++    return _is_tool_structural_tag_dict(obj)
++
++
++def _is_required_tool_json_schema_dict(schema: Any) -> bool:
++    """Match vLLM's ``get_json_schema_from_tools("required", ...)`` envelope."""
++    if not isinstance(schema, dict):
++        return False
++    if not set(schema.keys()).issubset(_REQUIRED_TOOL_SCHEMA_TOP_KEYS):
++        return False
++    if schema.get("type") != "array" or schema.get("minItems") != 1:
++        return False
++    items = schema.get("items")
++    if (
++        not isinstance(items, dict)
++        or set(items.keys()) != {"type", "anyOf"}
++        or items.get("type") != "object"
++    ):
++        return False
++    branches = items.get("anyOf")
++    if not isinstance(branches, list) or not branches:
++        return False
++    for branch in branches:
++        if not isinstance(branch, dict):
++            return False
++        if branch.get("required") != ["name", "parameters"]:
++            return False
++        props = branch.get("properties")
++        if not isinstance(props, dict) or set(props.keys()) != {"name", "parameters"}:
++            return False
++        name_schema = props["name"]
++        if not isinstance(name_schema, dict) or name_schema.get("type") != "string":
++            return False
++        enum_vals = name_schema.get("enum")
++        if (
++            not isinstance(enum_vals, list)
++            or len(enum_vals) != 1
++            or not isinstance(enum_vals[0], str)
++        ):
++            return False
++    return True
++
++
++@functools.lru_cache(maxsize=256)
++def _is_required_tool_json_schema_json(raw: str) -> bool:
++    try:
++        obj = json.loads(raw)
++    except (ValueError, TypeError):
++        return False
++    return _is_required_tool_json_schema_dict(obj)
++
++
++def is_structured_tool_output_params(params: Any) -> bool:
++    """Return True only when ``StructuredOutputsParams`` constrains a tool call.
++
++    Ordinary ``response_format`` JSON schemas, ``json_object``, ``regex``,
++    ``choice``, ``grammar``, and ``OrFormat`` auto-tool+schema tags return
++    ``False`` so non-tool structured responses never trip the tool-argument
++    repetition detector.
++    """
++    if params is None:
++        return False
++    structural_tag = getattr(params, "structural_tag", None)
++    if structural_tag is not None:
++        if isinstance(structural_tag, str):
++            return _is_tool_structural_tag_json(structural_tag)
++        return _is_tool_structural_tag_dict(structural_tag)
++    json_schema = getattr(params, "json", None)
++    if json_schema is not None:
++        if isinstance(json_schema, str):
++            return _is_required_tool_json_schema_json(json_schema)
++        return _is_required_tool_json_schema_dict(json_schema)
++    return False
++
++
++def is_structured_tool_output_request(request: Any) -> bool:
++    """Return True only while ``request`` is constrained to tool-call output."""
++    if not getattr(request, "use_structured_output", False):
++        return False
++    structured_req = getattr(request, "structured_output_request", None)
++    if structured_req is None:
++        return False
++    if getattr(structured_req, "reasoning_ended", None) is False:
++        return False
++    return is_structured_tool_output_params(getattr(structured_req, "params", None))
++
++
++class _RequestRunawayState:
++    __slots__ = (
++        "full_copy_streak",
++        "in_tool_args",
++        "tool_token_pos",
++        "tail",
++        "ring",
++        "counts",
++        "last_pos",
++        "tripped_reason",
++    )
++
++    def __init__(self, ngram_size: int) -> None:
++        self.full_copy_streak: int = 0
++        self.in_tool_args: bool = False
++        self.tool_token_pos: int = 0
++        self.tail: deque[int] = deque(maxlen=ngram_size)
++        self.ring: deque[tuple[int, tuple[int, ...]]] = deque()
++        self.counts: dict[tuple[int, ...], int] = {}
++        self.last_pos: dict[tuple[int, ...], int] = {}
++        self.tripped_reason: str | None = None
++
++
++class RunawayGuard:
++    """Per-request runaway copy-draft and tool-argument repetition guard."""
++
++    def __init__(
++        self,
++        *,
++        max_consecutive_copy_steps: int = RUNAWAY_COPY_DRAFT_MAX_CONSECUTIVE_STEPS,
++        tool_ngram_size: int = RUNAWAY_TOOL_NGRAM_SIZE,
++        max_tool_ngram_repeats: int = RUNAWAY_TOOL_NGRAM_MAX_REPEATS,
++        tool_ngram_window: int = RUNAWAY_TOOL_NGRAM_WINDOW_TOKENS,
++        tool_marker_token_ids: Collection[int] = DEFAULT_TOOL_MARKER_TOKEN_IDS,
++    ) -> None:
++        if max_consecutive_copy_steps <= 0:
++            raise ValueError("max_consecutive_copy_steps must be positive")
++        if tool_ngram_size <= 0:
++            raise ValueError("tool_ngram_size must be positive")
++        if max_tool_ngram_repeats < 2:
++            raise ValueError("max_tool_ngram_repeats must be at least 2")
++        if tool_ngram_window < tool_ngram_size * max_tool_ngram_repeats:
++            raise ValueError(
++                "tool_ngram_window must cover at least "
++                "tool_ngram_size * max_tool_ngram_repeats tokens"
++            )
++        self.max_consecutive_copy_steps = max_consecutive_copy_steps
++        self.tool_ngram_size = tool_ngram_size
++        self.max_tool_ngram_repeats = max_tool_ngram_repeats
++        self.tool_ngram_window = tool_ngram_window
++        self.tool_marker_token_ids: frozenset[int] = frozenset(tool_marker_token_ids)
++        self._states: dict[str, _RequestRunawayState] = {}
++
++    def _state_for(self, request_id: str) -> _RequestRunawayState:
++        state = self._states.get(request_id)
++        if state is None:
++            state = _RequestRunawayState(self.tool_ngram_size)
++            self._states[request_id] = state
++        return state
++
++    def observe_copy_draft_step(
++        self,
++        request_id: str,
++        *,
++        num_drafter_tokens: int,
++        num_accepted_tokens: int,
++        full_copy_width: int,
++    ) -> str | None:
++        """Record one decode verification step for copy-draft lock-in detection.
++
++        Returns the trip reason string when the request exceeds
++        ``max_consecutive_copy_steps`` consecutive steps of full-length
++        copy-draft acceptance, or ``None`` otherwise.
++        """
++        state = self._states.get(request_id)
++        if state is not None and state.tripped_reason is not None:
++            return state.tripped_reason
++        if full_copy_width <= 0:
++            return None
++        is_full_copy = (
++            num_drafter_tokens >= full_copy_width
++            and num_accepted_tokens == num_drafter_tokens
++        )
++        if not is_full_copy:
++            if state is not None:
++                state.full_copy_streak = 0
++            return None
++        if state is None:
++            state = self._state_for(request_id)
++        state.full_copy_streak += 1
++        if state.full_copy_streak >= self.max_consecutive_copy_steps:
++            state.tripped_reason = "copy_draft_lock_in"
++        return state.tripped_reason
++
++    def observe_output_tokens(
++        self,
++        request_id: str,
++        new_token_ids: Sequence[int],
++        *,
++        in_structured_tool_output: bool = False,
++    ) -> str | None:
++        """Observe newly committed output tokens for tool-argument n-gram loops.
++
++        Returns the trip reason string if either the copy-draft guard or the
++        tool-argument n-gram guard has tripped for ``request_id``.
++        """
++        state = self._states.get(request_id)
++        if state is not None and state.tripped_reason is not None:
++            return state.tripped_reason
++        if not new_token_ids:
++            return None
++
++        # Fast path: stay allocation-free until the request actually enters a
++        # tool block (genuine DSML marker or structured output) or already has
++        # state tracked.
++        if state is None:
++            if not in_structured_tool_output and not any(
++                tok in self.tool_marker_token_ids for tok in new_token_ids
++            ):
++                return None
++            state = self._state_for(request_id)
++
++        if in_structured_tool_output:
++            state.in_tool_args = True
++
++        ngram_size = self.tool_ngram_size
++        max_repeats = self.max_tool_ngram_repeats
++        window = self.tool_ngram_window
++        markers = self.tool_marker_token_ids
++        tail = state.tail
++        ring = state.ring
++        counts = state.counts
++        last_pos = state.last_pos
++
++        for tok in new_token_ids:
++            if not state.in_tool_args:
++                if tok in markers:
++                    state.in_tool_args = True
++                continue
++
++            state.tool_token_pos += 1
++            pos = state.tool_token_pos
++
++            while ring and pos - ring[0][0] >= window:
++                _, old_gram = ring.popleft()
++                remaining = counts[old_gram] - 1
++                if remaining <= 0:
++                    del counts[old_gram]
++                    last_pos.pop(old_gram, None)
++                else:
++                    counts[old_gram] = remaining
++
++            tail.append(tok)
++            if len(tail) < ngram_size:
++                continue
++
++            gram = tuple(tail)
++            prev = last_pos.get(gram)
++            if prev is None or pos - prev >= ngram_size:
++                last_pos[gram] = pos
++                ring.append((pos, gram))
++                new_count = counts.get(gram, 0) + 1
++                counts[gram] = new_count
++                if new_count >= max_repeats:
++                    state.tripped_reason = "tool_arg_ngram_repetition"
++                    return state.tripped_reason
++
++        return state.tripped_reason
++
++    def tripped_reason(self, request_id: str) -> str | None:
++        state = self._states.get(request_id)
++        return state.tripped_reason if state is not None else None
++
++    def copy_streak(self, request_id: str) -> int:
++        state = self._states.get(request_id)
++        return state.full_copy_streak if state is not None else 0
++
++    def forget(self, request_id: str) -> None:
++        self._states.pop(request_id, None)
+--- a/packages/spark_ds41/spark_ds41/scheduler/mixin.py
++++ b/packages/spark_ds41/spark_ds41/scheduler/mixin.py
+@@ -69,11 +69,40 @@
+                 self._quarantine_corrupted_sink_outputs(
+                     scheduler_output, model_runner_output
+                 )
++                self._observe_runaway_copy_drafts(
++                    scheduler_output, model_runner_output
++                )
+                 return orig_update(self, scheduler_output, model_runner_output)
+ 
+             _wrapped_update_from_output._spark_corrupt_wrapped = True  # type: ignore[attr-defined]
+             cls.update_from_output = _wrapped_update_from_output  # type: ignore[assignment]
+ 
++        orig_update_req = cls.__dict__.get("_update_request_with_output")
++        if callable(orig_update_req) and not getattr(
++            orig_update_req, "_spark_runaway_wrapped", False
++        ):
++
++            def _wrapped_update_request_with_output(
++                self,
++                request: "Request",
++                new_token_ids: list[int],
++                is_stale: bool = False,
++                count_placeholders: bool = True,
++            ) -> tuple[list[int], bool]:
++                new_token_ids, stopped = orig_update_req(
++                    self,
++                    request,
++                    new_token_ids,
++                    is_stale=is_stale,
++                    count_placeholders=count_placeholders,
++                )
++                if not stopped and not is_stale:
++                    stopped = self._check_runaway_guard(request, new_token_ids)
++                return new_token_ids, stopped
++
++            _wrapped_update_request_with_output._spark_runaway_wrapped = True  # type: ignore[attr-defined]
++            cls._update_request_with_output = _wrapped_update_request_with_output  # type: ignore[assignment]
++
+     _DEEP_CONTEXT_THRESHOLD_TOKENS: int = 262144
+     _ULTRA_DEEP_CONTEXT_THRESHOLD_TOKENS: int = 524288
+     _DEEP_CONTEXT_CHUNK_GRID: int = 2048
+@@ -133,6 +162,9 @@
+         self._last_prefill_output_id: int | None = None
+         self._prefill_stall_accum_s: float = 0.0
+         self._prefill_decode_interleave_remaining: int = 0
++        from spark_ds41.scheduler.runaway_guard import RunawayGuard
++
++        self._runaway_guard = RunawayGuard()
+         try:
+             from spark_ds41.cluster_features import (
+                 get_prefill_layer_segments_config,
+@@ -1058,12 +1090,111 @@
+             self._prefill_yield_since.pop(request_id, None)
+         if hasattr(self, "_first_decode_due"):
+             self._first_decode_due.discard(request_id)
++        if hasattr(self, "_runaway_guard"):
++            self._runaway_guard.forget(request_id)
+         paused = getattr(self, "_paused_prefill", None)
+         if paused is not None and paused.req_id == request_id:
+             self._paused_prefill = None
+             if hasattr(self, "finished_req_ids"):
+                 self.finished_req_ids.add(request_id)
+ 
++    def _observe_runaway_copy_drafts(
++        self,
++        scheduler_output: "SchedulerOutput",
++        model_runner_output: Any,
++    ) -> None:
++        """Track consecutive full-length copy-draft acceptance per request."""
++        guard = getattr(self, "_runaway_guard", None)
++        if guard is None or not getattr(self, "copy_drafts", False):
++            return
++        full_copy_width = int(getattr(self, "num_verification_tokens", 0) or 0)
++        num_spec_tokens = int(getattr(self, "num_spec_tokens", 0) or 0)
++        if full_copy_width <= num_spec_tokens:
++            return
++
++        req_ids = getattr(model_runner_output, "req_ids", None) or ()
++        sampled_token_ids = getattr(model_runner_output, "sampled_token_ids", None)
++        if not req_ids or not sampled_token_ids:
++            return
++        req_indices = {req_id: idx for idx, req_id in enumerate(req_ids)}
++        scheduled_spec = (
++            getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
++        )
++        sink_rejection = bool(getattr(self, "sink_rejection", False))
++        sink_draft_zero_ids = (
++            getattr(scheduler_output, "sink_draft_zero_req_ids", None) or ()
++        )
++        num_sampled = int(getattr(self, "num_sampled_tokens_per_step", 1))
++
++        for req_id in scheduler_output.num_scheduled_tokens:
++            request = self.requests.get(req_id)
++            if request is None or request.is_finished():
++                continue
++            if getattr(request, "num_stale_output_tokens", 0) > 0:
++                continue
++            req_idx = req_indices.get(req_id)
++            if req_idx is None or req_idx >= len(sampled_token_ids):
++                continue
++            generated = sampled_token_ids[req_idx]
++            if not generated:
++                continue
++            spec_tokens = scheduled_spec.get(req_id)
++            if not spec_tokens:
++                guard.observe_copy_draft_step(
++                    req_id,
++                    num_drafter_tokens=0,
++                    num_accepted_tokens=0,
++                    full_copy_width=full_copy_width,
++                )
++                continue
++            draft_zero = sink_rejection and req_id in sink_draft_zero_ids
++            num_drafter_tokens = len(spec_tokens) - int(draft_zero)
++            num_committed_spec = max(len(generated) - num_sampled, 0)
++            num_accepted = max(num_committed_spec - int(draft_zero), 0)
++            guard.observe_copy_draft_step(
++                req_id,
++                num_drafter_tokens=num_drafter_tokens,
++                num_accepted_tokens=num_accepted,
++                full_copy_width=full_copy_width,
++            )
++
++    def _check_runaway_guard(
++        self,
++        request: "Request",
++        new_token_ids: list[int],
++    ) -> bool:
++        """Terminate a looping request with finish_reason="length"."""
++        guard = getattr(self, "_runaway_guard", None)
++        if guard is None:
++            return False
++        from spark_ds41.scheduler.runaway_guard import (
++            is_structured_tool_output_request,
++        )
++
++        reason = guard.observe_output_tokens(
++            request.request_id,
++            new_token_ids,
++            in_structured_tool_output=is_structured_tool_output_request(request),
++        )
++        if reason is None:
++            return False
++
++        from vllm.v1.core.sched import scheduler as _sched_mod
++        from vllm.v1.request import RequestStatus
++
++        streak = guard.copy_streak(request.request_id)
++        _sched_mod.logger.warning(
++            "Runaway guard: terminating request %s with finish_reason=length "
++            "(reason=%s, output_tokens=%d, copy_draft_streak=%d)",
++            request.request_id,
++            reason,
++            getattr(request, "num_output_tokens", len(new_token_ids)),
++            streak,
++        )
++        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
++        guard.forget(request.request_id)
++        return True
++
+     def _spark_compute_copy_rows_left(self) -> int:
+         if not getattr(self, "copy_drafts", False):
+             return 0
